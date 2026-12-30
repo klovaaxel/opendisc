@@ -1,13 +1,19 @@
 //! OpenDisc API process wiring.
 
+mod test_login;
+
+use std::fmt;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use opendisc_core::Core;
 use opendisc_v1::{TokenVerifier, UnconfiguredVerifier, WorkOsVerifier, router};
 use tokio::net::TcpListener;
+
+pub use test_login::{DEFAULT_WORKOS_API_BASE, STATE_COOKIE, TestLoginConfig};
 
 /// Bind address used when `OPENDISC_BIND` is unset.
 pub const DEFAULT_BIND: &str = "127.0.0.1:3000";
@@ -16,7 +22,7 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:3000";
 pub const DEFAULT_DATABASE: &str = "opendisc.db";
 
 /// Process configuration for bind address, database, and WorkOS verification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApiConfig {
     /// SQLite database path.
     pub database_path: PathBuf,
@@ -26,18 +32,45 @@ pub struct ApiConfig {
     pub workos_issuer: Option<String>,
     /// WorkOS JWKS URL override.
     pub workos_jwks_url: Option<String>,
+    /// WorkOS API key used only by the test login screen code exchange.
+    pub workos_api_key: Option<String>,
+    /// WorkOS API origin override for the test login screen.
+    pub workos_api_base: Option<String>,
+    /// Redirect URI registered with WorkOS for the test login screen.
+    pub workos_redirect_uri: Option<String>,
+}
+
+impl fmt::Debug for ApiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiConfig")
+            .field("database_path", &self.database_path)
+            .field("workos_client_id", &self.workos_client_id)
+            .field("workos_issuer", &self.workos_issuer)
+            .field("workos_jwks_url", &self.workos_jwks_url)
+            .field(
+                "workos_api_key",
+                &self.workos_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("workos_api_base", &self.workos_api_base)
+            .field("workos_redirect_uri", &self.workos_redirect_uri)
+            .finish()
+    }
 }
 
 impl ApiConfig {
     /// Read process configuration from the environment.
     #[must_use]
     pub fn from_env() -> Self {
-        Self::from_vars(
+        let mut config = Self::from_vars(
             std::env::var("OPENDISC_DATABASE").ok(),
             std::env::var("WORKOS_CLIENT_ID").ok(),
             std::env::var("WORKOS_ISSUER").ok(),
             std::env::var("WORKOS_JWKS_URL").ok(),
-        )
+        );
+        config.workos_api_key = nonempty(std::env::var("WORKOS_API_KEY").ok());
+        config.workos_api_base = nonempty(std::env::var("WORKOS_API_BASE").ok());
+        config.workos_redirect_uri = nonempty(std::env::var("WORKOS_REDIRECT_URI").ok());
+        config
     }
 
     /// Build configuration from optional environment values.
@@ -57,7 +90,23 @@ impl ApiConfig {
             workos_client_id: client_id.filter(|value| !value.is_empty()),
             workos_issuer: issuer.filter(|value| !value.is_empty()),
             workos_jwks_url: jwks_url.filter(|value| !value.is_empty()),
+            workos_api_key: None,
+            workos_api_base: None,
+            workos_redirect_uri: None,
         }
+    }
+}
+
+fn nonempty(value: Option<String>) -> Option<String> {
+    value.filter(|item| !item.is_empty())
+}
+
+/// Public origin for a bound listener, falling back to [`DEFAULT_BIND`].
+#[must_use]
+pub fn public_base_from_addr(addr: io::Result<SocketAddr>) -> String {
+    match addr {
+        Ok(addr) => format!("http://{addr}"),
+        Err(_) => format!("http://{DEFAULT_BIND}"),
     }
 }
 
@@ -75,11 +124,22 @@ pub async fn serve_with_config(
     config: ApiConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
+    let public_base = public_base_from_addr(listener.local_addr());
     let core = Core::open(&config.database_path).map_err(io::Error::other)?;
     let verifier = verifier_from_config(&config);
-    axum::serve(listener, router(core, verifier))
-        .with_graceful_shutdown(shutdown)
-        .await
+    let test_login = TestLoginConfig::from_api(
+        config.workos_client_id.clone(),
+        config.workos_api_key.clone(),
+        config.workos_api_base.clone(),
+        config.workos_redirect_uri.clone(),
+        &public_base,
+    );
+    axum::serve(
+        listener,
+        router(core, verifier).merge(test_login::router(test_login)),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
 }
 
 /// Read the bind address from `OPENDISC_BIND`, or [`DEFAULT_BIND`].
@@ -143,6 +203,56 @@ mod tests {
         assert_eq!(filled.workos_client_id.as_deref(), Some("client_123"));
         assert_eq!(filled.workos_issuer.as_deref(), Some("https://issuer.test"));
         assert_eq!(filled.workos_jwks_url.as_deref(), Some("https://jwks.test"));
+        assert!(filled.workos_api_key.is_none());
+    }
+
+    #[test]
+    fn debug_redacts_workos_api_key() {
+        let config = ApiConfig {
+            database_path: PathBuf::from(DEFAULT_DATABASE),
+            workos_client_id: Some("client_123".to_owned()),
+            workos_issuer: None,
+            workos_jwks_url: None,
+            workos_api_key: Some("sk_secret_value".to_owned()),
+            workos_api_base: None,
+            workos_redirect_uri: None,
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("sk_secret_value"));
+    }
+
+    #[test]
+    fn public_base_falls_back_when_local_addr_fails() {
+        let addr = "127.0.0.1:3456".parse().expect("addr");
+        assert_eq!(public_base_from_addr(Ok(addr)), "http://127.0.0.1:3456");
+        assert_eq!(
+            public_base_from_addr(Err(io::Error::other("no addr"))),
+            format!("http://{DEFAULT_BIND}")
+        );
+    }
+
+    #[test]
+    fn nonempty_filters_missing_and_empty_values() {
+        assert!(nonempty(None).is_none());
+        assert!(nonempty(Some(String::new())).is_none());
+        assert_eq!(
+            nonempty(Some("sk_test".to_owned())).as_deref(),
+            Some("sk_test")
+        );
+        let rendered = format!(
+            "{:?}",
+            ApiConfig {
+                database_path: PathBuf::from(DEFAULT_DATABASE),
+                workos_client_id: None,
+                workos_issuer: None,
+                workos_jwks_url: None,
+                workos_api_key: None,
+                workos_api_base: None,
+                workos_redirect_uri: None,
+            }
+        );
+        assert!(rendered.contains("workos_api_key: None"));
     }
 
     #[test]
@@ -201,6 +311,9 @@ mod tests {
             workos_client_id: Some("client_123".to_owned()),
             workos_issuer: Some(String::new()),
             workos_jwks_url: Some("http://127.0.0.1:9/jwks".to_owned()),
+            workos_api_key: None,
+            workos_api_base: None,
+            workos_redirect_uri: None,
         });
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

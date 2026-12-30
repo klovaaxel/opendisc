@@ -10,6 +10,7 @@ description = "OpenDisc /v1 HTTP adapter"
 [dependencies]
 axum.workspace = true
 opendisc-core.workspace = true
+tower-http.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

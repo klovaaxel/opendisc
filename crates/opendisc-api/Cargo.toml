@@ -1,0 +1,21 @@
+[package]
+name = "opendisc-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "OpenDisc API process"
+
+[[bin]]
+name = "opendisc-api"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+opendisc-core.workspace = true
+opendisc-v1.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

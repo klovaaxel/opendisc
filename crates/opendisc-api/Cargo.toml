@@ -7,6 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 description = "OpenDisc API process"
 
+[lib]
+name = "opendisc_api"
+path = "src/lib.rs"
+
 [[bin]]
 name = "opendisc-api"
 path = "src/main.rs"
@@ -16,6 +20,9 @@ axum.workspace = true
 opendisc-core.workspace = true
 opendisc-v1.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
 
 [lints]
 workspace = true

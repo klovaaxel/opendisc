@@ -10,6 +10,8 @@ The public HTTP API is versioned. `/v1` is the current experience API. A breakin
 
 Public auth uses WorkOS AuthKit for email, Apple, and Google. The Rust API verifies the AuthKit token once, then issues an OpenDisc session. Native client details are not decided yet.
 
+`/v1` requests have a 1 second time limit. Scoring and auth routes are not implemented yet.
+
 ## Layout
 
 - `crates/opendisc-core` — domain core and SQLite

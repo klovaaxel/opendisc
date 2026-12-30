@@ -15,7 +15,7 @@ cargo audit
 
 If a pull request changes UI screens, include screenshots of the changed screens in the PR description. API-only pull requests do not need screenshots.
 
-The `/v1` adapter rejects a request that takes longer than 1 second, and it rejects a body larger than 64 KiB. Auth routes `POST /v1/login`, `GET /v1/session`, and `POST /v1/logout` use the same timeout, body limit, coverage gate, and request-path tests. Scoring routes are not implemented yet; when they land, they use those same checks.
+The `/v1` adapter rejects a request that takes longer than 1 second, and it rejects a body larger than 64 KiB. Auth routes `POST /v1/login`, `GET /v1/session`, and `POST /v1/logout` use the same timeout, body limit, coverage gate, and request-path tests. Live-score routes use those same checks. `GET /v1/rounds/{roundId}/events` returns a Server-Sent Events stream after the handler authorizes the reader; the 1 second limit covers that setup, and `GET` of the card stays the source of truth.
 
 Login verification reads `WORKOS_CLIENT_ID` and optional `WORKOS_ISSUER` and `WORKOS_JWKS_URL`. Tests use a fake token verifier and a local JWKS server. They do not call live WorkOS.
 

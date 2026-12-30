@@ -1,10 +1,11 @@
 //! OpenDisc `/v1` HTTP adapter.
 //!
-//! Handlers parse HTTP and call [`opendisc_core::Core`]. Scoring routes are not
-//! implemented yet. Every request is bounded by [`REQUEST_TIMEOUT`] and
-//! [`MAX_BODY_BYTES`].
+//! Handlers parse HTTP and call [`opendisc_core::Core`]. Every request is bounded
+//! by [`REQUEST_TIMEOUT`] and [`MAX_BODY_BYTES`]. Live-score handlers stay thin:
+//! they load the OpenDisc session and call the domain core.
 
 mod problem;
+mod score;
 mod verify;
 
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use std::time::Duration;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use opendisc_core::{AuthError, Core, IssuedSession, SessionUser, WORKOS_PROVIDER};
 use serde::{Deserialize, Serialize};
@@ -29,8 +30,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
-struct AppState {
-    core: Core,
+pub(crate) struct AppState {
+    pub(crate) core: Core,
     verifier: Arc<dyn TokenVerifier>,
 }
 
@@ -43,7 +44,21 @@ pub fn router(core: Core, verifier: Arc<dyn TokenVerifier>) -> Router {
                 .route("/health", get(health))
                 .route("/login", post(login))
                 .route("/session", get(session))
-                .route("/logout", post(logout)),
+                .route("/logout", post(logout))
+                .route("/courses", get(score::list_courses))
+                .route("/courses/{course_id}", get(score::get_course))
+                .route("/rounds", post(score::create_round))
+                .route("/rounds/{round_id}", get(score::get_round))
+                .route("/rounds/{round_id}/setup", put(score::set_setup))
+                .route("/rounds/{round_id}/group", put(score::replace_group))
+                .route("/rounds/{round_id}/join", post(score::join_round))
+                .route("/rounds/{round_id}/start", post(score::start_round))
+                .route(
+                    "/rounds/{round_id}/holes/{hole_number}/scores",
+                    put(score::save_hole_scores),
+                )
+                .route("/rounds/{round_id}/card", get(score::get_card))
+                .route("/rounds/{round_id}/events", get(score::get_events)),
         )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
@@ -119,7 +134,7 @@ async fn logout(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn require_json(headers: &HeaderMap) -> Result<(), Problem> {
+pub(crate) fn require_json(headers: &HeaderMap) -> Result<(), Problem> {
     let Some(value) = headers.get(header::CONTENT_TYPE) else {
         return Err(Problem::unsupported_media_type());
     };
@@ -137,7 +152,7 @@ fn require_json(headers: &HeaderMap) -> Result<(), Problem> {
     }
 }
 
-fn bearer_token(headers: &HeaderMap) -> Result<String, Problem> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Result<String, Problem> {
     let Some(value) = headers.get(header::AUTHORIZATION) else {
         return Err(Problem::unauthorized("Missing session"));
     };
@@ -153,7 +168,7 @@ fn bearer_token(headers: &HeaderMap) -> Result<String, Problem> {
     Ok(token.to_owned())
 }
 
-fn map_json_rejection(err: axum::extract::rejection::JsonRejection) -> Problem {
+pub(crate) fn map_json_rejection(err: axum::extract::rejection::JsonRejection) -> Problem {
     if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
         Problem::payload_too_large()
     } else {
@@ -185,7 +200,7 @@ async fn spawn_login(core: Core, subject: String) -> Result<IssuedSession, Probl
     }
 }
 
-async fn spawn_session(core: Core, token: String) -> Result<SessionUser, Problem> {
+pub(crate) async fn spawn_session(core: Core, token: String) -> Result<SessionUser, Problem> {
     match tokio::task::spawn_blocking(move || core.session_user(&token)).await {
         Ok(Ok(user)) => Ok(user),
         Ok(Err(err)) => Err(map_auth_error(err)),

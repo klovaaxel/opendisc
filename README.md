@@ -10,7 +10,7 @@ The public HTTP API is versioned. `/v1` is the current experience API. A breakin
 
 Public auth uses WorkOS AuthKit for email, Apple, and Google. The Rust API verifies the AuthKit token once, then issues an OpenDisc session. Native client details are not decided yet.
 
-`/v1` requests have a 1 second time limit. Auth routes exist: `POST /v1/login`, `GET /v1/session`, and `POST /v1/logout`. Scoring routes are not implemented yet.
+`/v1` requests have a 1 second time limit. Auth routes exist: `POST /v1/login`, `GET /v1/session`, and `POST /v1/logout`. Live-score routes list prerecorded courses, create and start a round, save hole scores, read the shared card, and stream card-revision notices.
 
 Login accepts a WorkOS AuthKit access token, maps the WorkOS user id to an OpenDisc user, and returns an opaque OpenDisc session. Later `/v1` requests use that session. Sessions expire after 7 days of idle time or 30 days total. Set `WORKOS_CLIENT_ID`, and optionally `WORKOS_ISSUER` and `WORKOS_JWKS_URL`, before login can succeed. `OPENDISC_DATABASE` selects the SQLite file.
 

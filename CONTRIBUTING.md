@@ -18,3 +18,5 @@ If a pull request changes UI screens, include screenshots of the changed screens
 The `/v1` adapter rejects a request that takes longer than 1 second, and it rejects a body larger than 64 KiB. Auth routes `POST /v1/login`, `GET /v1/session`, and `POST /v1/logout` use the same timeout, body limit, coverage gate, and request-path tests. Scoring routes are not implemented yet; when they land, they use those same checks.
 
 Login verification reads `WORKOS_CLIENT_ID` and optional `WORKOS_ISSUER` and `WORKOS_JWKS_URL`. Tests use a fake token verifier and a local JWKS server. They do not call live WorkOS.
+
+The test login screen at `/test/login` is served by the API process. It needs `WORKOS_CLIENT_ID` and `WORKOS_API_KEY` for a live AuthKit try-out. Test-screen routes are outside `/v1`, so they are not bound by the `/v1` one-second timeout. Tests fake the WorkOS authenticate endpoint on a local server. They do not call live WorkOS.

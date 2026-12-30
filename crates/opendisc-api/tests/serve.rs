@@ -18,6 +18,9 @@ async fn health_over_tcp_returns_ok_within_timeout() {
         workos_client_id: None,
         workos_issuer: None,
         workos_jwks_url: None,
+        workos_api_key: None,
+        workos_api_base: None,
+        workos_redirect_uri: None,
     };
 
     let server = tokio::spawn(async move {
@@ -52,6 +55,9 @@ async fn serve_fails_when_database_path_is_a_directory() {
         workos_client_id: None,
         workos_issuer: None,
         workos_jwks_url: None,
+        workos_api_key: None,
+        workos_api_base: None,
+        workos_redirect_uri: None,
     };
     let err = serve_with_config(listener, config, async {})
         .await

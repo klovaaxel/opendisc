@@ -1,0 +1,20 @@
+services:
+  api:
+    build: .
+    image: opendisc-api:test
+    ports:
+      - "3000:3000"
+    environment:
+      OPENDISC_BIND: 0.0.0.0:3000
+      OPENDISC_DATABASE: /data/opendisc.db
+      WORKOS_CLIENT_ID: ${WORKOS_CLIENT_ID:-}
+      WORKOS_API_KEY: ${WORKOS_API_KEY:-}
+      WORKOS_REDIRECT_URI: ${WORKOS_REDIRECT_URI:-}
+      WORKOS_ISSUER: ${WORKOS_ISSUER:-}
+      WORKOS_JWKS_URL: ${WORKOS_JWKS_URL:-}
+      WORKOS_API_BASE: ${WORKOS_API_BASE:-}
+    volumes:
+      - opendisc-data:/data
+
+volumes:
+  opendisc-data:

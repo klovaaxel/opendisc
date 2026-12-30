@@ -1,22 +1,31 @@
-[package]
-name = "opendisc"
+[workspace]
+members = [
+    "crates/opendisc-api",
+    "crates/opendisc-core",
+    "crates/opendisc-v1",
+]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.101.0"
 publish = false
-description = "OpenDisc API: domain core and embedded SQLite on one node"
 
-[dependencies]
+[workspace.dependencies]
+opendisc-core = { path = "crates/opendisc-core" }
+opendisc-v1 = { path = "crates/opendisc-v1" }
+axum = "0.8.9"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-
-[dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1.49.0", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tower = { version = "0.5.3", features = ["util"] }
 
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
 
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "deny"
 panic = "deny"
 indexing_slicing = "deny"

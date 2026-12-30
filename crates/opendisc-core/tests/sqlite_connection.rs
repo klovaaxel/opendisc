@@ -1,4 +1,4 @@
-use opendisc::Database;
+use opendisc_core::Database;
 use tempfile::NamedTempFile;
 
 #[test]

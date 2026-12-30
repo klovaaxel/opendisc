@@ -22,6 +22,32 @@ To try the test screen against WorkOS Staging, set `WORKOS_CLIENT_ID` and `WORKO
 
 `WORKOS_API_KEY` stays in the environment. Do not commit it. Optional overrides: `WORKOS_REDIRECT_URI`, `WORKOS_API_BASE`, `OPENDISC_BIND`.
 
+## Test container
+
+Anyone with Docker can boot the API and the `/test/login` screen:
+
+```
+cp .env.example .env
+docker compose up --build
+```
+
+Then open `http://127.0.0.1:3000/test/login`.
+
+The image does not contain WorkOS keys. Supply them at startup in `.env` or the process environment. Empty values in `.env.example` are treated as unset.
+
+| Variable | Needed for live login | Notes |
+| --- | --- | --- |
+| `WORKOS_CLIENT_ID` | yes | Runtime only |
+| `WORKOS_API_KEY` | yes | Runtime only. Do not bake in or commit |
+| `WORKOS_REDIRECT_URI` | yes for a reachable host | Must match Staging and the browser URL. The container binds `0.0.0.0:3000`, so set this to the callback the browser uses, for example `http://127.0.0.1:3000/test/login/callback` |
+| `WORKOS_ISSUER` | no | Optional |
+| `WORKOS_JWKS_URL` | no | Optional |
+| `WORKOS_API_BASE` | no | Optional |
+| `OPENDISC_BIND` | no | Image default `0.0.0.0:3000` |
+| `OPENDISC_DATABASE` | no | Image default `/data/opendisc.db` on the `opendisc-data` volume |
+
+Without `WORKOS_CLIENT_ID` and `WORKOS_API_KEY`, `/test/login` still loads and `/test/login/start` fails closed.
+
 ## Layout
 
 - `crates/opendisc-core` — domain core and SQLite

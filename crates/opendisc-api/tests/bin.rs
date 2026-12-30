@@ -4,12 +4,17 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tempfile::NamedTempFile;
+
 #[test]
 fn binary_serves_health_within_timeout() {
+    let db = NamedTempFile::new().expect("temp database file");
     let port = free_port();
     let bind = format!("127.0.0.1:{port}");
     let mut child = Command::new(env!("CARGO_BIN_EXE_opendisc-api"))
         .env("OPENDISC_BIND", &bind)
+        .env("OPENDISC_DATABASE", db.path())
+        .env_remove("WORKOS_CLIENT_ID")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

@@ -1,19 +1,27 @@
 use std::time::{Duration, Instant};
 
-use opendisc_api::serve_until;
+use opendisc_api::{ApiConfig, serve_with_config};
+use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 #[tokio::test]
 async fn health_over_tcp_returns_ok_within_timeout() {
+    let db = NamedTempFile::new().expect("temp database file");
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind test listener");
     let addr = listener.local_addr().expect("listener addr");
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let config = ApiConfig {
+        database_path: db.path().to_path_buf(),
+        workos_client_id: None,
+        workos_issuer: None,
+        workos_jwks_url: None,
+    };
 
     let server = tokio::spawn(async move {
-        serve_until(listener, async move {
+        serve_with_config(listener, config, async move {
             let _ = stop_rx.await;
         })
         .await
@@ -31,6 +39,24 @@ async fn health_over_tcp_returns_ok_within_timeout() {
 
     let _ = stop_tx.send(());
     server.await.expect("server task").expect("server shutdown");
+}
+
+#[tokio::test]
+async fn serve_fails_when_database_path_is_a_directory() {
+    let dir = tempfile::tempdir().expect("temp directory");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test listener");
+    let config = ApiConfig {
+        database_path: dir.path().to_path_buf(),
+        workos_client_id: None,
+        workos_issuer: None,
+        workos_jwks_url: None,
+    };
+    let err = serve_with_config(listener, config, async {})
+        .await
+        .expect_err("directory is not a database");
+    assert!(!err.to_string().is_empty());
 }
 
 struct HttpResponse {

@@ -9,11 +9,17 @@ description = "OpenDisc /v1 HTTP adapter"
 
 [dependencies]
 axum.workspace = true
+jsonwebtoken.workspace = true
 opendisc-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
 tower-http.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
 tower.workspace = true
 
 [lints]

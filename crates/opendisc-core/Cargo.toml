@@ -8,7 +8,11 @@ publish.workspace = true
 description = "OpenDisc domain core and embedded SQLite"
 
 [dependencies]
+base64.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 rusqlite.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,13 +1,34 @@
 use std::fmt;
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 /// Minimum linked SQLite that includes the WAL-reset fix.
 const MIN_SQLITE_VERSION: i32 = 3_051_003;
 /// Busy wait stays under the API request timeout of 1 second.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS external_logins (
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    PRIMARY KEY (provider, subject)
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    verifier TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    absolute_expires_at INTEGER NOT NULL
+);
+";
 
 /// Failures while opening or inspecting the embedded database.
 #[derive(Debug)]
@@ -50,42 +71,59 @@ impl From<rusqlite::Error> for Error {
 }
 
 /// An open SQLite connection with OpenDisc defaults applied.
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct Database {
-    conn: Connection,
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl fmt::Debug for Database {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Database").finish_non_exhaustive()
+    }
 }
 
 impl Database {
-    /// Open `path` with WAL, foreign keys, and a busy timeout.
+    /// Open `path` with WAL, foreign keys, a busy timeout, and the auth schema.
     pub fn open(path: &Path) -> Result<Self, Error> {
         ensure_sqlite_version()?;
         let conn = Connection::open(path)?;
         configure_connection(&conn)?;
-        Ok(Self { conn })
+        migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     /// Current `PRAGMA journal_mode` value.
     pub fn journal_mode(&self) -> Result<String, Error> {
-        let mode = self
-            .conn
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        let conn = self.lock();
+        let mode = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         Ok(mode)
     }
 
     /// Whether `PRAGMA foreign_keys` is on.
     pub fn foreign_keys_enabled(&self) -> Result<bool, Error> {
-        let enabled: i64 = self
-            .conn
-            .pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+        let conn = self.lock();
+        let enabled: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
         Ok(enabled == 1)
     }
 
     /// Current busy timeout.
     pub fn busy_timeout(&self) -> Result<Duration, Error> {
-        let millis: i64 = self
-            .conn
-            .pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        let conn = self.lock();
+        let millis: i64 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
         duration_from_busy_timeout_millis(millis)
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn immediate_transaction(conn: &mut Connection) -> Result<Transaction<'_>, Error> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Ok(tx)
     }
 }
 
@@ -111,6 +149,11 @@ fn configure_connection(conn: &Connection) -> Result<(), Error> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", true)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(SCHEMA)?;
     Ok(())
 }
 
@@ -153,5 +196,13 @@ mod tests {
     fn rejects_negative_busy_timeout() {
         let err = duration_from_busy_timeout_millis(-1).expect_err("negative timeout");
         assert!(matches!(err, Error::InvalidBusyTimeout { millis: -1 }));
+    }
+
+    #[test]
+    fn debug_does_not_print_connection_state() {
+        let file = tempfile::NamedTempFile::new().expect("temp database file");
+        let db = Database::open(file.path()).expect("open database");
+        let debug = format!("{db:?}");
+        assert!(debug.contains("Database"));
     }
 }

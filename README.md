@@ -8,7 +8,7 @@ The database is embedded SQLite on one node.
 
 The public HTTP API is versioned. `/v1` is the current experience API. A breaking change gets `/v2`, with an overlap while old clients catch up.
 
-Public auth uses WorkOS AuthKit for email, Apple, and Google. The Rust API verifies the AuthKit token once, then issues an OpenDisc session. Native client details are not decided yet.
+Public auth uses WorkOS AuthKit for email, Apple, and Google. The Rust API verifies the AuthKit token once, then issues an OpenDisc session. The iPhone app uses AuthKit with PKCE, then `POST /v1/login`. The app never holds a WorkOS API key.
 
 `/v1` requests have a 1 second time limit. Auth routes exist: `POST /v1/login`, `GET /v1/session`, and `POST /v1/logout`. Live-score routes list prerecorded courses, create and start a round, save hole scores, read the shared card, and stream card-revision notices.
 
@@ -53,6 +53,21 @@ Without `WORKOS_CLIENT_ID` and `WORKOS_API_KEY`, `/test/login` still loads and `
 - `crates/opendisc-core` — domain core and SQLite
 - `crates/opendisc-v1` — `/v1` HTTP adapter
 - `crates/opendisc-api` — process entry
+- `ios/` — SwiftUI iPhone app
+
+## iPhone app
+
+The first client is a thin SwiftUI iPhone app. It signs in with WorkOS AuthKit using PKCE, stores the OpenDisc session in the Keychain, and talks to `/v1`.
+
+```
+cd ios
+xcodegen generate
+open OpenDisc.xcodeproj
+```
+
+The default API is `http://127.0.0.1:3000`. Override `OPENDISC_API_BASE_URL` in the scheme environment when the API is elsewhere. Register `opendisc://auth/callback` as a WorkOS redirect URI before a live AuthKit sign-in. Staging currently allows the test-login HTTP callbacks only.
+
+The app shows one scorekeeper and hole-done scoring. Join by round id and join code remains the fallback when a player was added by display name only.
 
 ## Checks
 

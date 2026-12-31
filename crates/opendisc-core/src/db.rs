@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id TEXT NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL,
-    absolute_expires_at INTEGER NOT NULL
+    absolute_expires_at INTEGER NOT NULL,
+    csrf_token TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS courses (
     id TEXT PRIMARY KEY NOT NULL,
@@ -211,6 +212,22 @@ fn configure_connection(conn: &Connection) -> Result<(), Error> {
 
 fn migrate(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(SCHEMA)?;
+    ensure_session_csrf_column(conn)?;
+    Ok(())
+}
+
+fn ensure_session_csrf_column(conn: &Connection) -> Result<(), Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in names {
+        if name? == "csrf_token" {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        "ALTER TABLE sessions ADD COLUMN csrf_token TEXT NOT NULL DEFAULT ''",
+        [],
+    )?;
     Ok(())
 }
 
@@ -261,5 +278,34 @@ mod tests {
         let db = Database::open(file.path()).expect("open database");
         let debug = format!("{db:?}");
         assert!(debug.contains("Database"));
+    }
+
+    #[test]
+    fn migrates_sessions_table_without_csrf_token() {
+        let file = tempfile::NamedTempFile::new().expect("temp database file");
+        {
+            let conn = rusqlite::Connection::open(file.path()).expect("raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    verifier TEXT PRIMARY KEY NOT NULL,
+                    user_id TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    last_seen_at INTEGER NOT NULL,
+                    absolute_expires_at INTEGER NOT NULL
+                );",
+            )
+            .expect("old sessions table");
+        }
+        let db = Database::open(file.path()).expect("migrate");
+        let conn = db.lock();
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(sessions)")
+            .expect("table info");
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(1))
+            .expect("names")
+            .map(|name| name.expect("name"))
+            .collect();
+        assert!(names.iter().any(|name| name == "csrf_token"));
     }
 }

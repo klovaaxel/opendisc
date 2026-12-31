@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use opendisc_core::{
     Card, CardRevisionNotice, CreateRound, GroupPlayer, SaveHoleScores, ScoreError, SetRoundSetup,
-    WriteMeta, request_hash,
+    SetScorekeeper, WriteMeta, request_hash,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,7 +18,9 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::problem::Problem;
-use crate::{AppState, bearer_token, map_json_rejection, require_json, spawn_session};
+use crate::{
+    AppState, map_json_rejection, presented_session, require_csrf, require_json, spawn_session,
+};
 
 const EVENT_WAIT: Duration = Duration::from_millis(400);
 
@@ -46,7 +48,7 @@ pub(crate) async fn list_courses(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Problem> {
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, false).await?;
     let core = state.core.clone();
     let courses = spawn_score(move || core.list_courses(&user.user_id)).await?;
     Ok(Json(serde_json::json!({ "courses": courses })))
@@ -57,10 +59,20 @@ pub(crate) async fn get_course(
     headers: HeaderMap,
     Path(course_id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, false).await?;
     let core = state.core.clone();
     let course = spawn_score(move || core.get_course(&user.user_id, &course_id)).await?;
     Ok(Json(course))
+}
+
+pub(crate) async fn list_rounds(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Problem> {
+    let user = session_user(&state, &headers, false).await?;
+    let core = state.core.clone();
+    let rounds = spawn_score(move || core.list_readable_rounds(&user.user_id)).await?;
+    Ok(Json(serde_json::json!({ "rounds": rounds })))
 }
 
 pub(crate) async fn create_round(
@@ -70,7 +82,7 @@ pub(crate) async fn create_round(
 ) -> Result<impl IntoResponse, Problem> {
     require_json(&headers)?;
     let Json(payload) = body.map_err(map_json_rejection)?;
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, true).await?;
     let encoded = json_bytes(serde_json::json!({
         "courseId": &payload.course_id,
         "layoutId": &payload.layout_id,
@@ -91,7 +103,7 @@ pub(crate) async fn get_round(
     headers: HeaderMap,
     Path(round_id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, false).await?;
     let core = state.core.clone();
     let round = spawn_score(move || core.get_round(&user.user_id, &round_id)).await?;
     Ok(Json(round))
@@ -105,7 +117,7 @@ pub(crate) async fn set_setup(
 ) -> Result<impl IntoResponse, Problem> {
     require_json(&headers)?;
     let Json(payload) = body.map_err(map_json_rejection)?;
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, true).await?;
     let route = format!("PUT /v1/rounds/{round_id}/setup");
     let encoded = json_bytes(serde_json::json!(payload));
     let meta = write_meta(&headers, &route, &encoded, None)?;
@@ -124,7 +136,7 @@ pub(crate) async fn replace_group(
 ) -> Result<impl IntoResponse, Problem> {
     require_json(&headers)?;
     let Json(payload) = body.map_err(map_json_rejection)?;
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, true).await?;
     let route = format!("PUT /v1/rounds/{round_id}/group");
     let encoded = json_bytes(serde_json::json!(payload.players));
     let meta = write_meta(&headers, &route, &encoded, None)?;
@@ -144,7 +156,7 @@ pub(crate) async fn join_round(
 ) -> Result<impl IntoResponse, Problem> {
     require_json(&headers)?;
     let Json(payload) = body.map_err(map_json_rejection)?;
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, true).await?;
     let route = format!("POST /v1/rounds/{round_id}/join");
     let encoded = json_bytes(serde_json::json!({
         "joinCode": &payload.join_code,
@@ -162,18 +174,51 @@ pub(crate) async fn join_round(
     Ok(Json(round))
 }
 
+pub(crate) async fn set_scorekeeper(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(round_id): Path<String>,
+    body: Result<Json<SetScorekeeper>, axum::extract::rejection::JsonRejection>,
+) -> Result<impl IntoResponse, Problem> {
+    require_json(&headers)?;
+    let Json(payload) = body.map_err(map_json_rejection)?;
+    let user = session_user(&state, &headers, true).await?;
+    let route = format!("PUT /v1/rounds/{round_id}/scorekeeper");
+    let encoded = json_bytes(serde_json::json!(payload));
+    let meta = write_meta(&headers, &route, &encoded, None)?;
+    let core = state.core.clone();
+    let user_id = user.user_id;
+    let round =
+        spawn_score(move || core.set_scorekeeper(&user_id, &round_id, &payload, &meta)).await?;
+    Ok(Json(round))
+}
+
 pub(crate) async fn start_round(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(round_id): Path<String>,
 ) -> Result<impl IntoResponse, Problem> {
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, true).await?;
     let route = format!("POST /v1/rounds/{round_id}/start");
     let meta = write_meta(&headers, &route, b"", None)?;
     let core = state.core.clone();
     let user_id = user.user_id;
     let round = spawn_score(move || core.start_round(&user_id, &round_id, &meta)).await?;
     Ok(Json(round))
+}
+
+pub(crate) async fn finish_round(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(round_id): Path<String>,
+) -> Result<Response, Problem> {
+    let user = session_user(&state, &headers, true).await?;
+    let route = format!("POST /v1/rounds/{round_id}/finish");
+    let meta = write_meta(&headers, &route, b"", None)?;
+    let core = state.core.clone();
+    let user_id = user.user_id;
+    let card = spawn_score(move || core.finish_round(&user_id, &round_id, &meta)).await?;
+    card_response(card, None)
 }
 
 pub(crate) async fn save_hole_scores(
@@ -184,7 +229,7 @@ pub(crate) async fn save_hole_scores(
 ) -> Result<Response, Problem> {
     require_json(&headers)?;
     let Json(payload) = body.map_err(map_json_rejection)?;
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, true).await?;
     let if_match = parse_if_match(&headers)?;
     let route = format!("PUT /v1/rounds/{round_id}/holes/{hole_number}/scores");
     let encoded = json_bytes(serde_json::json!(payload));
@@ -203,7 +248,7 @@ pub(crate) async fn get_card(
     headers: HeaderMap,
     Path(round_id): Path<String>,
 ) -> Result<Response, Problem> {
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, false).await?;
     let core = state.core.clone();
     let card = spawn_score(move || core.get_card(&user.user_id, &round_id)).await?;
     card_response(card, if_none_match(&headers))
@@ -214,7 +259,7 @@ pub(crate) async fn get_events(
     headers: HeaderMap,
     Path(round_id): Path<String>,
 ) -> Result<Response, Problem> {
-    let user = session_user(&state, &headers).await?;
+    let user = session_user(&state, &headers, false).await?;
     let core = state.core.clone();
     let user_id = user.user_id.clone();
     let notice_round = round_id.clone();
@@ -284,9 +329,13 @@ fn serialize_notice(notice: &CardRevisionNotice) -> String {
 async fn session_user(
     state: &AppState,
     headers: &HeaderMap,
+    write: bool,
 ) -> Result<opendisc_core::SessionUser, Problem> {
-    let token = bearer_token(headers)?;
-    spawn_session(state.core.clone(), token).await
+    let presented = presented_session(headers)?;
+    if write && presented.cookie {
+        require_csrf(state, headers, &presented.token).await?;
+    }
+    spawn_session(state.core.clone(), presented.token).await
 }
 
 fn write_meta(
@@ -385,6 +434,11 @@ pub(crate) fn map_score_error(err: ScoreError) -> Problem {
             "This Idempotency-Key was already used with a different request",
         ),
         ScoreError::InvalidRequest => Problem::bad_request("The request could not be accepted"),
+        ScoreError::IncompleteCard => Problem::conflict(
+            "https://opendisc.example/problems/incomplete-card",
+            "Conflict",
+            "Every hole needs a score for every scored player before the round can finish",
+        ),
         ScoreError::Database(_) | ScoreError::Codec | ScoreError::Random => Problem::internal(),
     }
 }

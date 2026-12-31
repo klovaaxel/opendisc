@@ -117,6 +117,8 @@ pub struct IssuedSession {
     pub session: String,
     /// OpenDisc user id.
     pub user_id: String,
+    /// CSRF token for cookie-authenticated writes.
+    pub csrf_token: String,
 }
 
 /// Domain handle for users, sessions, and scoring.
@@ -227,6 +229,65 @@ impl Core {
         Ok(SessionUser { user_id })
     }
 
+    /// Return the CSRF token stored for a live session.
+    ///
+    /// Sessions created before CSRF tokens were stored have an empty value.
+    /// The first lookup mints and stores a token so those sessions keep working.
+    pub fn session_csrf_token(&self, session: &str) -> Result<String, AuthError> {
+        if session.is_empty() {
+            return Err(AuthError::InvalidSession);
+        }
+        let verifier = session_verifier(session);
+        let token: Option<String> = {
+            let conn = self.db.lock();
+            conn.query_row(
+                "SELECT csrf_token FROM sessions WHERE verifier = ?1",
+                params![verifier],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        match token {
+            Some(token) if !token.is_empty() => {
+                self.session_user(session)?;
+                Ok(token)
+            }
+            Some(_) => {
+                self.session_user(session)?;
+                let csrf_token = random_session_secret(self.random.as_ref())?;
+                let conn = self.db.lock();
+                conn.execute(
+                    "UPDATE sessions SET csrf_token = ?1 WHERE verifier = ?2 AND csrf_token = ''",
+                    params![csrf_token, verifier],
+                )?;
+                let stored: String = conn.query_row(
+                    "SELECT csrf_token FROM sessions WHERE verifier = ?1",
+                    params![verifier],
+                    |row| row.get(0),
+                )?;
+                if stored.is_empty() {
+                    Err(AuthError::InvalidSession)
+                } else {
+                    Ok(stored)
+                }
+            }
+            None => Err(AuthError::InvalidSession),
+        }
+    }
+
+    /// Accept `csrf` when it matches the live session's stored CSRF token.
+    pub fn verify_csrf(&self, session: &str, csrf: &str) -> Result<(), AuthError> {
+        if csrf.is_empty() {
+            return Err(AuthError::InvalidSession);
+        }
+        let stored = self.session_csrf_token(session)?;
+        if stored == csrf {
+            Ok(())
+        } else {
+            Err(AuthError::InvalidSession)
+        }
+    }
+
     /// Delete the server-side session for `session`.
     pub fn logout(&self, session: &str) -> Result<(), AuthError> {
         if session.is_empty() {
@@ -298,21 +359,24 @@ fn insert_session(
     random: &dyn Random,
 ) -> Result<IssuedSession, AuthError> {
     let session = random_session_secret(random)?;
+    let csrf_token = random_session_secret(random)?;
     let verifier = session_verifier(&session);
     tx.execute(
-        "INSERT INTO sessions (verifier, user_id, created_at, last_seen_at, absolute_expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO sessions (verifier, user_id, created_at, last_seen_at, absolute_expires_at, csrf_token)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             verifier,
             user_id,
             now,
             now,
-            now.saturating_add(ABSOLUTE_TIMEOUT_SECS)
+            now.saturating_add(ABSOLUTE_TIMEOUT_SECS),
+            csrf_token
         ],
     )?;
     Ok(IssuedSession {
         session,
         user_id: user_id.to_owned(),
+        csrf_token,
     })
 }
 
@@ -390,14 +454,108 @@ mod tests {
 
     #[test]
     fn login_creates_opendisc_user_not_workos_id() {
-        let (_file, core, _clock) = open_core();
+        let (file, core, _clock) = open_core();
         let issued = core
             .login_with_external(WORKOS_PROVIDER, "user_workos_1")
             .expect("login");
         assert_ne!(issued.user_id, "user_workos_1");
         assert!(!issued.session.is_empty());
+        assert!(!issued.csrf_token.is_empty());
         let user = core.session_user(&issued.session).expect("session");
         assert_eq!(user.user_id, issued.user_id);
+        assert_eq!(
+            core.session_csrf_token(&issued.session).expect("csrf"),
+            issued.csrf_token
+        );
+        core.verify_csrf(&issued.session, &issued.csrf_token)
+            .expect("csrf matches");
+        assert!(matches!(
+            core.verify_csrf(&issued.session, "wrong"),
+            Err(AuthError::InvalidSession)
+        ));
+        assert!(matches!(
+            core.verify_csrf(&issued.session, ""),
+            Err(AuthError::InvalidSession)
+        ));
+        assert!(matches!(
+            core.session_csrf_token(""),
+            Err(AuthError::InvalidSession)
+        ));
+        assert!(matches!(
+            core.session_csrf_token("missing-session"),
+            Err(AuthError::InvalidSession)
+        ));
+        {
+            let conn = rusqlite::Connection::open(file.path()).expect("second connection");
+            conn.execute("UPDATE sessions SET csrf_token = ''", [])
+                .expect("clear csrf");
+        }
+        let minted = core
+            .session_csrf_token(&issued.session)
+            .expect("mint csrf for a migrated session");
+        assert!(!minted.is_empty());
+        assert_ne!(minted, issued.csrf_token);
+        assert_eq!(
+            core.session_csrf_token(&issued.session).expect("csrf"),
+            minted
+        );
+        core.verify_csrf(&issued.session, &minted)
+            .expect("minted csrf matches");
+        {
+            let conn = rusqlite::Connection::open(file.path()).expect("second connection");
+            conn.execute("UPDATE sessions SET csrf_token = ''", [])
+                .expect("clear csrf again");
+        }
+        let failing = Core::open_with(
+            file.path(),
+            Arc::new(FakeClock::new(1_700_000_000)),
+            Arc::new(FailingRandom),
+        )
+        .expect("core with failing random");
+        assert!(matches!(
+            failing.session_csrf_token(&issued.session),
+            Err(AuthError::Random)
+        ));
+        {
+            let conn = rusqlite::Connection::open(file.path()).expect("second connection");
+            conn.execute_batch(
+                "CREATE TRIGGER clear_minted_csrf AFTER UPDATE OF csrf_token ON sessions
+                 WHEN NEW.csrf_token != ''
+                 BEGIN
+                   UPDATE sessions SET csrf_token = '' WHERE verifier = NEW.verifier;
+                 END;",
+            )
+            .expect("csrf wipe trigger");
+        }
+        assert!(matches!(
+            core.session_csrf_token(&issued.session),
+            Err(AuthError::InvalidSession)
+        ));
+        {
+            let conn = rusqlite::Connection::open(file.path()).expect("second connection");
+            conn.execute_batch(
+                "DROP TRIGGER clear_minted_csrf;
+                 UPDATE sessions SET csrf_token = '';
+                 CREATE TRIGGER drop_session_after_csrf AFTER UPDATE OF csrf_token ON sessions
+                 BEGIN
+                   DELETE FROM sessions WHERE verifier = NEW.verifier;
+                 END;",
+            )
+            .expect("csrf delete trigger");
+        }
+        assert!(matches!(
+            core.session_csrf_token(&issued.session),
+            Err(AuthError::Database(_))
+        ));
+        {
+            let conn = core.database().lock();
+            conn.execute_batch("ALTER TABLE sessions DROP COLUMN csrf_token")
+                .expect("drop csrf column");
+        }
+        assert!(matches!(
+            core.session_csrf_token(&issued.session),
+            Err(AuthError::Database(_))
+        ));
     }
 
     #[test]

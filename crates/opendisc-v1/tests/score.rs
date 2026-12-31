@@ -972,6 +972,111 @@ impl Clock for AfterSessionPanic {
 }
 
 #[tokio::test]
+async fn cookie_write_maps_csrf_database_failure_to_500() {
+    let file = NamedTempFile::new().expect("temp database file");
+    let core = Core::open(file.path()).expect("open core");
+    let issued = core
+        .login_with_external("workos", "user_workos_scorekeeper")
+        .expect("seed session");
+    {
+        let conn = rusqlite::Connection::open(file.path()).expect("second connection");
+        conn.execute_batch("DROP TABLE sessions")
+            .expect("drop sessions");
+    }
+    let app = router(core, Arc::new(FakeVerifier));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rounds")
+                .header(
+                    header::COOKIE,
+                    format!("__Host-opendisc_session={}", issued.session),
+                )
+                .header("x-csrf-token", issued.csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", "csrf-db")
+                .body(Body::from(
+                    r#"{"courseId":"crs_lilla_vik","layoutId":"lay_front_9"}"#,
+                ))
+                .expect("create request"),
+        )
+        .await
+        .expect("create response");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn cookie_write_maps_csrf_panic_to_500() {
+    let file = NamedTempFile::new().expect("temp database file");
+    let issuer = Core::open(file.path()).expect("open issuer");
+    let issued = issuer
+        .login_with_external("workos", "user_workos_scorekeeper")
+        .expect("seed session");
+    let reader = Core::open_with(file.path(), Arc::new(PanicClock), Arc::new(OsRandom))
+        .expect("open reader");
+    let app = router(reader, Arc::new(FakeVerifier));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rounds")
+                .header(
+                    header::COOKIE,
+                    format!("__Host-opendisc_session={}", issued.session),
+                )
+                .header("x-csrf-token", issued.csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", "csrf-join-panic")
+                .body(Body::from(
+                    r#"{"courseId":"crs_lilla_vik","layoutId":"lay_front_9"}"#,
+                ))
+                .expect("create request"),
+        )
+        .await
+        .expect("create response");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn cookie_write_maps_csrf_after_session_panic_to_500() {
+    let file = NamedTempFile::new().expect("temp database file");
+    let issuer = Core::open(file.path()).expect("open issuer");
+    let issued = issuer
+        .login_with_external("workos", "user_workos_scorekeeper")
+        .expect("seed session");
+    let reader = Core::open_with(
+        file.path(),
+        Arc::new(AfterSessionPanic {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }),
+        Arc::new(OsRandom),
+    )
+    .expect("open reader");
+    let app = router(reader, Arc::new(FakeVerifier));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rounds")
+                .header(
+                    header::COOKIE,
+                    format!("__Host-opendisc_session={}", issued.session),
+                )
+                .header("x-csrf-token", issued.csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", "csrf-panic")
+                .body(Body::from(
+                    r#"{"courseId":"crs_lilla_vik","layoutId":"lay_front_9"}"#,
+                ))
+                .expect("create request"),
+        )
+        .await
+        .expect("create response");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
 async fn scoring_maps_core_task_panic_to_500() {
     let file = NamedTempFile::new().expect("temp database file");
     let issuer = Core::open(file.path()).expect("open issuer");
@@ -1379,4 +1484,443 @@ async fn events_stream_stops_when_the_channel_closes_during_send() {
     }
     drop(events);
     tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+fn cookie_pair(response: &axum::http::Response<Body>, name: &str) -> String {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with(&format!("{name}=")))
+        .and_then(|value| value.split(';').next())
+        .expect("cookie")
+        .to_owned()
+}
+
+async fn login_with_cookies(app: &axum::Router, access_token: &str) -> (String, String, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"access_token":"{access_token}"}}"#
+                )))
+                .expect("login request"),
+        )
+        .await
+        .expect("login response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let session_cookie = cookie_pair(&response, "__Host-opendisc_session");
+    let csrf_cookie = cookie_pair(&response, "__Host-opendisc_csrf");
+    let set_cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("Secure"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let body = json_body(response).await;
+    let csrf = body
+        .get("csrf_token")
+        .and_then(Value::as_str)
+        .expect("csrf_token")
+        .to_owned();
+    assert!(csrf_cookie.ends_with(&csrf));
+    (
+        body.get("session")
+            .and_then(Value::as_str)
+            .expect("session")
+            .to_owned(),
+        session_cookie,
+        csrf,
+    )
+}
+
+async fn send_cookie(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    session_cookie: &str,
+    csrf: Option<&str>,
+    body: Option<Value>,
+    extra_headers: &[(&str, String)],
+) -> axum::http::Response<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::COOKIE, session_cookie);
+    if body.is_some() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    if let Some(csrf) = csrf {
+        builder = builder.header("x-csrf-token", csrf);
+    }
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, value);
+    }
+    let payload = match body {
+        Some(value) => Body::from(value.to_string()),
+        None => Body::empty(),
+    };
+    app.clone()
+        .oneshot(builder.body(payload).expect("request"))
+        .await
+        .expect("response")
+}
+
+#[tokio::test]
+async fn cookie_session_lists_rounds_and_requires_csrf_on_writes() {
+    let (_file, app) = test_app();
+    let (_session, cookie, csrf) = login_with_cookies(&app, "scorekeeper-token").await;
+
+    let listed = send_cookie(&app, "GET", "/v1/rounds", &cookie, None, None, &[]).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+
+    let missing_csrf = send_cookie(
+        &app,
+        "POST",
+        "/v1/rounds",
+        &cookie,
+        None,
+        Some(json!({
+            "courseId": "crs_lilla_vik",
+            "layoutId": "lay_front_9"
+        })),
+        &[("idempotency-key", "cookie-no-csrf".to_owned())],
+    )
+    .await;
+    assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+
+    let wrong_csrf = send_cookie(
+        &app,
+        "POST",
+        "/v1/rounds",
+        &cookie,
+        Some("wrong-csrf"),
+        Some(json!({
+            "courseId": "crs_lilla_vik",
+            "layoutId": "lay_front_9"
+        })),
+        &[("idempotency-key", "cookie-wrong-csrf".to_owned())],
+    )
+    .await;
+    assert_eq!(wrong_csrf.status(), StatusCode::FORBIDDEN);
+
+    let created = send_cookie(
+        &app,
+        "POST",
+        "/v1/rounds",
+        &cookie,
+        Some(&csrf),
+        Some(json!({
+            "courseId": "crs_lilla_vik",
+            "layoutId": "lay_front_9"
+        })),
+        &[("idempotency-key", "cookie-create".to_owned())],
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    let listed = send_cookie(&app, "GET", "/v1/rounds", &cookie, None, None, &[]).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let list_body = json_body(listed).await;
+    let rounds = list_body
+        .get("rounds")
+        .and_then(Value::as_array)
+        .expect("rounds");
+    assert_eq!(rounds.len(), 1);
+
+    let session = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/session")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("session request"),
+        )
+        .await
+        .expect("session response");
+    assert_eq!(session.status(), StatusCode::OK);
+    let session_body = json_body(session).await;
+    assert_eq!(
+        session_body.get("csrf_token").and_then(Value::as_str),
+        Some(csrf.as_str())
+    );
+
+    let logout_missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/logout")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("logout request"),
+        )
+        .await
+        .expect("logout response");
+    assert_eq!(logout_missing.status(), StatusCode::FORBIDDEN);
+
+    let logout = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/logout")
+                .header(header::COOKIE, &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .expect("logout request"),
+        )
+        .await
+        .expect("logout response");
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn scorekeeper_handoff_and_finish_complete_card() {
+    let (_file, app) = test_app();
+    let (scorekeeper, scorekeeper_user) = login(&app, "scorekeeper-token").await;
+    let (member, member_user) = login(&app, "member-token").await;
+    let (outsider, _) = login(&app, "outsider-token").await;
+
+    let created = send(
+        &app,
+        "POST",
+        "/v1/rounds",
+        &scorekeeper,
+        Some(json!({
+            "courseId": "crs_lilla_vik",
+            "layoutId": "lay_front_9"
+        })),
+        &[("idempotency-key", "gap-create".to_owned())],
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_body = json_body(created).await;
+    let round_id = created_body
+        .get("roundId")
+        .and_then(Value::as_str)
+        .expect("roundId")
+        .to_owned();
+
+    let listed = send(&app, "GET", "/v1/rounds", &scorekeeper, None, &[]).await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let outsider_list = send(&app, "GET", "/v1/rounds", &outsider, None, &[]).await;
+    assert_eq!(outsider_list.status(), StatusCode::OK);
+    let outsider_body = json_body(outsider_list).await;
+    assert_eq!(
+        outsider_body
+            .get("rounds")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let grouped = send(
+        &app,
+        "PUT",
+        &format!("/v1/rounds/{round_id}/group"),
+        &scorekeeper,
+        Some(json!({
+            "players": [
+                { "displayName": "Anna", "scored": true, "userId": scorekeeper_user },
+                { "displayName": "Bo", "scored": true, "userId": member_user }
+            ]
+        })),
+        &[("idempotency-key", "gap-group".to_owned())],
+    )
+    .await;
+    assert_eq!(grouped.status(), StatusCode::OK);
+    let group_body = json_body(grouped).await;
+    let players = group_body
+        .get("players")
+        .and_then(Value::as_array)
+        .expect("players");
+    let anna = players
+        .iter()
+        .find(|player| player.get("displayName").and_then(Value::as_str) == Some("Anna"))
+        .and_then(|player| player.get("playerId"))
+        .and_then(Value::as_str)
+        .expect("anna")
+        .to_owned();
+    let bo = players
+        .iter()
+        .find(|player| player.get("displayName").and_then(Value::as_str) == Some("Bo"))
+        .and_then(|player| player.get("playerId"))
+        .and_then(Value::as_str)
+        .expect("bo")
+        .to_owned();
+
+    let assigned = send(
+        &app,
+        "PUT",
+        &format!("/v1/rounds/{round_id}/scorekeeper"),
+        &scorekeeper,
+        Some(json!({ "userId": member_user })),
+        &[("idempotency-key", "gap-assign".to_owned())],
+    )
+    .await;
+    assert_eq!(assigned.status(), StatusCode::OK);
+
+    let setup = send(
+        &app,
+        "PUT",
+        &format!("/v1/rounds/{round_id}/setup"),
+        &scorekeeper,
+        Some(json!({ "rulesAgreement": "pdga" })),
+        &[("idempotency-key", "gap-setup".to_owned())],
+    )
+    .await;
+    assert_eq!(setup.status(), StatusCode::OK);
+
+    let started = send(
+        &app,
+        "POST",
+        &format!("/v1/rounds/{round_id}/start"),
+        &scorekeeper,
+        None,
+        &[("idempotency-key", "gap-start".to_owned())],
+    )
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let mut revision = json_body(started)
+        .await
+        .get("revision")
+        .and_then(Value::as_i64)
+        .expect("revision");
+
+    let old_writer = send(
+        &app,
+        "PUT",
+        &format!("/v1/rounds/{round_id}/holes/1/scores"),
+        &scorekeeper,
+        Some(json!({
+            "scores": [
+                { "playerId": anna, "strokes": 3 },
+                { "playerId": bo, "strokes": 4 }
+            ]
+        })),
+        &[
+            ("idempotency-key", "gap-old-writer".to_owned()),
+            ("if-match", format!("\"{revision}\"")),
+        ],
+    )
+    .await;
+    assert_eq!(old_writer.status(), StatusCode::FORBIDDEN);
+
+    let handed = send(
+        &app,
+        "PUT",
+        &format!("/v1/rounds/{round_id}/scorekeeper"),
+        &member,
+        Some(json!({ "userId": scorekeeper_user })),
+        &[("idempotency-key", "gap-hand".to_owned())],
+    )
+    .await;
+    assert_eq!(handed.status(), StatusCode::OK);
+    revision = json_body(handed)
+        .await
+        .get("revision")
+        .and_then(Value::as_i64)
+        .expect("revision");
+
+    let incomplete = send(
+        &app,
+        "POST",
+        &format!("/v1/rounds/{round_id}/finish"),
+        &scorekeeper,
+        None,
+        &[("idempotency-key", "gap-finish-early".to_owned())],
+    )
+    .await;
+    assert_eq!(incomplete.status(), StatusCode::CONFLICT);
+
+    for hole in 1..=9 {
+        let saved = send(
+            &app,
+            "PUT",
+            &format!("/v1/rounds/{round_id}/holes/{hole}/scores"),
+            &scorekeeper,
+            Some(json!({
+                "scores": [
+                    { "playerId": anna, "strokes": 3 },
+                    { "playerId": bo, "strokes": 4 }
+                ]
+            })),
+            &[
+                ("idempotency-key", format!("gap-hole-{hole}")),
+                ("if-match", format!("\"{revision}\"")),
+            ],
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        revision = json_body(saved)
+            .await
+            .get("revision")
+            .and_then(Value::as_i64)
+            .expect("revision");
+    }
+
+    let finished = send(
+        &app,
+        "POST",
+        &format!("/v1/rounds/{round_id}/finish"),
+        &scorekeeper,
+        None,
+        &[("idempotency-key", "gap-finish".to_owned())],
+    )
+    .await;
+    assert_eq!(finished.status(), StatusCode::OK);
+    let card = json_body(finished).await;
+    assert_eq!(card.get("status").and_then(Value::as_str), Some("finished"));
+
+    let listed = send(&app, "GET", "/v1/rounds", &scorekeeper, None, &[]).await;
+    let list_body = json_body(listed).await;
+    assert_eq!(
+        list_body
+            .get("rounds")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+
+    let missing_key = send(
+        &app,
+        "POST",
+        &format!("/v1/rounds/{round_id}/finish"),
+        &scorekeeper,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(missing_key.status(), StatusCode::BAD_REQUEST);
+
+    let bad_csrf = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/rounds")
+                .header(header::COOKIE, "__Host-opendisc_session=missing")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    "x-csrf-token",
+                    HeaderValue::from_bytes(&[0xff]).expect("bytes"),
+                )
+                .header("idempotency-key", "bad-csrf")
+                .body(Body::from(
+                    r#"{"courseId":"crs_lilla_vik","layoutId":"lay_front_9"}"#,
+                ))
+                .expect("bad csrf"),
+        )
+        .await
+        .expect("bad csrf response");
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
 }

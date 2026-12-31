@@ -5,6 +5,11 @@ use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// Wait until the server answers before timing the health request.
+/// The `/v1` one-second budget applies to that request.
+const STARTUP_LIMIT: Duration = Duration::from_secs(10);
+const REQUEST_LIMIT: Duration = Duration::from_secs(1);
+
 #[tokio::test]
 async fn health_over_tcp_returns_ok_within_timeout() {
     let db = NamedTempFile::new().expect("temp database file");
@@ -30,14 +35,16 @@ async fn health_over_tcp_returns_ok_within_timeout() {
         .await
     });
 
+    wait_until_serving(addr).await;
+
     let started = Instant::now();
     let response = get_health(addr).await;
+    let elapsed = started.elapsed();
     assert_eq!(response.status, 200);
     assert_eq!(response.body, "ok");
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "health took {:?}",
-        started.elapsed()
+        elapsed < REQUEST_LIMIT,
+        "health took {elapsed:?}, limit is {REQUEST_LIMIT:?}"
     );
 
     let _ = stop_tx.send(());
@@ -70,42 +77,43 @@ struct HttpResponse {
     body: String,
 }
 
+async fn wait_until_serving(addr: std::net::SocketAddr) {
+    let deadline = Instant::now() + STARTUP_LIMIT;
+    loop {
+        if let Ok(response) = try_health(addr).await
+            && response.status == 200
+            && response.body == "ok"
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "test server did not serve health within {STARTUP_LIMIT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn get_health(addr: std::net::SocketAddr) -> HttpResponse {
-    let mut stream = connect_with_retry(addr).await;
+    try_health(addr).await.expect("health request")
+}
+
+async fn try_health(addr: std::net::SocketAddr) -> std::io::Result<HttpResponse> {
+    let mut stream = TcpStream::connect(addr).await?;
     let request = format!("GET /v1/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
+    tokio::time::timeout(REQUEST_LIMIT, stream.write_all(request.as_bytes()))
         .await
-        .expect("write request");
+        .map_err(|_| std::io::Error::other("health write timed out"))??;
     let mut buf = String::new();
-    stream
-        .read_to_string(&mut buf)
+    tokio::time::timeout(REQUEST_LIMIT, stream.read_to_string(&mut buf))
         .await
-        .expect("read response");
+        .map_err(|_| std::io::Error::other("health read timed out"))??;
     let status = buf
         .split_whitespace()
         .nth(1)
-        .expect("status code")
+        .ok_or_else(|| std::io::Error::other("health response missing status"))?
         .parse()
-        .expect("numeric status");
+        .map_err(std::io::Error::other)?;
     let body = buf.split("\r\n\r\n").nth(1).unwrap_or("").trim().to_owned();
-    HttpResponse { status, body }
-}
-
-async fn connect_with_retry(addr: std::net::SocketAddr) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => return stream,
-            Err(err) if Instant::now() < deadline => {
-                let _ = err;
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Err(_) => {
-                return TcpStream::connect(addr)
-                    .await
-                    .expect("connect to test server");
-            }
-        }
-    }
+    Ok(HttpResponse { status, body })
 }

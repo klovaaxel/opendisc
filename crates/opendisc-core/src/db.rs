@@ -28,6 +28,63 @@ CREATE TABLE IF NOT EXISTS sessions (
     last_seen_at INTEGER NOT NULL,
     absolute_expires_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS courses (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS layouts (
+    id TEXT PRIMARY KEY NOT NULL,
+    course_id TEXT NOT NULL REFERENCES courses(id),
+    name TEXT NOT NULL,
+    hole_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rounds (
+    id TEXT PRIMARY KEY NOT NULL,
+    creator_user_id TEXT NOT NULL REFERENCES users(id),
+    scorekeeper_user_id TEXT NOT NULL REFERENCES users(id),
+    course_id TEXT NOT NULL REFERENCES courses(id),
+    layout_id TEXT NOT NULL REFERENCES layouts(id),
+    hole_count INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    rules_agreement TEXT,
+    scorekeeping_mode TEXT NOT NULL,
+    scoring_mode TEXT NOT NULL,
+    two_meter_rule INTEGER NOT NULL,
+    join_code TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS round_players (
+    id TEXT PRIMARY KEY NOT NULL,
+    round_id TEXT NOT NULL REFERENCES rounds(id),
+    display_name TEXT NOT NULL,
+    scored INTEGER NOT NULL,
+    user_id TEXT REFERENCES users(id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS round_players_linked_user
+    ON round_players(round_id, user_id) WHERE user_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS hole_scores (
+    round_id TEXT NOT NULL REFERENCES rounds(id),
+    hole_number INTEGER NOT NULL,
+    player_id TEXT NOT NULL REFERENCES round_players(id),
+    strokes INTEGER NOT NULL,
+    PRIMARY KEY (round_id, hole_number, player_id)
+);
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    user_id TEXT NOT NULL REFERENCES users(id),
+    key TEXT NOT NULL,
+    route TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, key)
+);
+INSERT OR IGNORE INTO courses (id, name) VALUES ('crs_lilla_vik', 'Lilla Vik');
+INSERT OR IGNORE INTO layouts (id, course_id, name, hole_count)
+    VALUES ('lay_full_18', 'crs_lilla_vik', 'Full 18', 18);
+INSERT OR IGNORE INTO layouts (id, course_id, name, hole_count)
+    VALUES ('lay_front_9', 'crs_lilla_vik', 'Front 9', 9);
 ";
 
 /// Failures while opening or inspecting the embedded database.

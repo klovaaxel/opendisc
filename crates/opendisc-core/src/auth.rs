@@ -119,12 +119,13 @@ pub struct IssuedSession {
     pub user_id: String,
 }
 
-/// Domain handle for users and sessions.
+/// Domain handle for users, sessions, and scoring.
 #[derive(Clone)]
 pub struct Core {
-    db: Database,
-    clock: Arc<dyn Clock>,
-    random: Arc<dyn Random>,
+    pub(crate) db: Database,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) random: Arc<dyn Random>,
+    pub(crate) events: Arc<crate::score::EventBus>,
 }
 
 impl fmt::Debug for Core {
@@ -140,6 +141,7 @@ impl Core {
             db: Database::open(path)?,
             clock: Arc::new(SystemClock),
             random: Arc::new(OsRandom),
+            events: Arc::new(crate::score::EventBus::new()),
         })
     }
 
@@ -153,6 +155,7 @@ impl Core {
             db: Database::open(path)?,
             clock,
             random,
+            events: Arc::new(crate::score::EventBus::new()),
         })
     }
 

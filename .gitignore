@@ -4,3 +4,7 @@
 *.db-wal
 *.db-shm
 .env
+ios/OpenDisc.xcodeproj/xcuserdata/
+ios/OpenDisc.xcodeproj/project.xcworkspace/xcuserdata/
+DerivedData/
+*.xcuserstate

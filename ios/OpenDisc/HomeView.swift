@@ -15,10 +15,10 @@ struct HomeView: View {
                     model.path.append(.setup)
                 }
                 .accessibilityHint("Choose a course, group, and rules.")
-                Button("Join a round") {
+                Button("Join or open a round") {
                     model.path.append(.join)
                 }
-                .accessibilityHint("Enter a round id and join code.")
+                .accessibilityHint("Enter a round id. Add the join code if you were added by name.")
             }
             if !model.liveRounds.isEmpty {
                 Section("Live rounds") {

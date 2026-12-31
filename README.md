@@ -67,7 +67,7 @@ open OpenDisc.xcodeproj
 
 The default API is `http://127.0.0.1:3000`. Override `OPENDISC_API_BASE_URL` in the scheme environment when the API is elsewhere. Register `opendisc://auth/callback` as a WorkOS redirect URI before a live AuthKit sign-in. Staging currently allows the test-login HTTP callbacks only.
 
-The app shows one scorekeeper and hole-done scoring. Join by round id and join code remains the fallback when a player was added by display name only.
+The app shows one scorekeeper and hole-done scoring. A signed-in player whose OpenDisc user is already on the group can open the round with the round id. Join by round id and join code remains the fallback when a player was added by display name only.
 
 ## Checks
 

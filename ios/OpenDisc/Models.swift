@@ -188,6 +188,13 @@ struct GroupPlayerWrite: Encodable, Hashable {
         case scored
         case userID = "userId"
     }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(displayName, forKey: .displayName)
+        try container.encode(scored, forKey: .scored)
+        try container.encodeIfPresent(userID, forKey: .userID)
+    }
 }
 
 struct GroupWrite: Encodable {

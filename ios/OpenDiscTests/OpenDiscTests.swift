@@ -69,6 +69,16 @@ final class OpenDiscTests: XCTestCase {
         XCTAssertTrue(pending.allHolesSaved)
     }
 
+    func testGroupWriteKeepsLinkedUserIDAndOmitsMissingUserID() throws {
+        let linked = GroupPlayerWrite(displayName: "Anna", scored: true, userID: "usr_1")
+        let named = GroupPlayerWrite(displayName: "Bo", scored: true, userID: nil)
+        let data = try JSONEncoder().encode(GroupWrite(players: [linked, named]))
+        let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let players = json?["players"] as? [[String: Any]]
+        XCTAssertEqual(players?[0]["userId"] as? String, "usr_1")
+        XCTAssertNil(players?[1]["userId"])
+    }
+
     func testRoundCacheRoundTrip() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("opendisc-cache-\(UUID().uuidString).json")
         let cache = RoundCache(fileURL: url)

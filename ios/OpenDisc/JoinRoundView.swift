@@ -19,26 +19,26 @@ struct JoinRoundView: View {
                     .autocorrectionDisabled()
                     .accessibilityLabel("Join code")
             } footer: {
-                Text("Join is the fallback when the scorekeeper added you by name only. If your OpenDisc user is already on the group, open the round from Home instead.")
+                Text("If your OpenDisc user is already on the group, the round id is enough. Enter the join code when the scorekeeper added you by name only.")
             }
             if let errorMessage {
                 Text(errorMessage)
                     .foregroundStyle(.red)
             }
-            Button(isJoining ? "Joining…" : "Join") {
-                Task { await join() }
+            Button(isJoining ? "Opening…" : "Open round") {
+                Task { await openOrJoin() }
             }
-            .disabled(isJoining || roundID.trimmingCharacters(in: .whitespaces).isEmpty || joinCode.trimmingCharacters(in: .whitespaces).isEmpty)
+            .disabled(isJoining || roundID.trimmingCharacters(in: .whitespaces).isEmpty)
         }
-        .navigationTitle("Join a round")
+        .navigationTitle("Join or open a round")
     }
 
-    private func join() async {
+    private func openOrJoin() async {
         isJoining = true
         defer { isJoining = false }
         errorMessage = nil
         do {
-            let round = try await model.joinRound(
+            let round = try await model.openOrJoinRound(
                 roundID: roundID.trimmingCharacters(in: .whitespacesAndNewlines),
                 joinCode: joinCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             )

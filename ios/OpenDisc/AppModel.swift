@@ -136,6 +136,22 @@ final class AppModel {
         }
     }
 
+    func openOrJoinRound(roundID: String, joinCode: String) async throws -> Round {
+        guard let sessionToken else { throw APIError.unauthorized }
+        do {
+            let round = try await api.getRound(sessionToken: sessionToken, roundID: roundID)
+            remember(round: round)
+            lastRound = round
+            return round
+        } catch APIError.notFound {
+            let trimmedCode = joinCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedCode.isEmpty {
+                throw APIError.message("This round is not linked to your account. Enter the join code.")
+            }
+            return try await joinRound(roundID: roundID, joinCode: trimmedCode)
+        }
+    }
+
     func joinRound(roundID: String, joinCode: String) async throws -> Round {
         guard let sessionToken else { throw APIError.unauthorized }
         let round = try await api.joinRound(
@@ -145,6 +161,7 @@ final class AppModel {
             idempotencyKey: UUID().uuidString
         )
         remember(round: round)
+        lastRound = round
         return round
     }
 

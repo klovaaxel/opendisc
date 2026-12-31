@@ -152,6 +152,12 @@ impl Problem {
         }
     }
 
+    /// Whether this problem is an authentication failure.
+    #[must_use]
+    pub const fn is_unauthorized(&self) -> bool {
+        matches!(self.status, StatusCode::UNAUTHORIZED)
+    }
+
     /// 500 Internal Server Error.
     #[must_use]
     pub const fn internal() -> Self {
@@ -234,5 +240,7 @@ mod tests {
             Problem::conflict("t", "Conflict", "x").status,
             StatusCode::CONFLICT
         );
+        assert!(Problem::unauthorized("x").is_unauthorized());
+        assert!(!Problem::forbidden("t", "Forbidden", "x").is_unauthorized());
     }
 }

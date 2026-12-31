@@ -103,6 +103,8 @@ pub enum ScoreError {
     IdempotencyKeyReuse,
     /// A setup, group, or create payload was rejected.
     InvalidRequest,
+    /// Finish was requested before every hole had a score for every scored player.
+    IncompleteCard,
 }
 
 impl fmt::Display for ScoreError {
@@ -125,6 +127,7 @@ impl fmt::Display for ScoreError {
             }
             Self::IdempotencyKeyReuse => write!(f, "idempotency key reuse"),
             Self::InvalidRequest => write!(f, "invalid request"),
+            Self::IncompleteCard => write!(f, "incomplete card"),
         }
     }
 }
@@ -146,7 +149,8 @@ impl std::error::Error for ScoreError {
             | Self::InvalidHoleScore
             | Self::CardRevisionMismatch { .. }
             | Self::IdempotencyKeyReuse
-            | Self::InvalidRequest => None,
+            | Self::InvalidRequest
+            | Self::IncompleteCard => None,
         }
     }
 }
@@ -361,6 +365,14 @@ pub struct HoleScore {
 pub struct SaveHoleScores {
     /// One score for every scored player.
     pub scores: Vec<HoleScore>,
+}
+
+/// Assign or hand off the round scorekeeper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetScorekeeper {
+    /// OpenDisc user who should keep score. Must be a linked group member.
+    pub user_id: String,
 }
 
 /// Idempotency and concurrency metadata for a scoring write.
@@ -609,6 +621,33 @@ impl Core {
         let conn = self.db.lock();
         require_user(&conn, user_id)?;
         load_round_for_user(&conn, user_id, round_id)
+    }
+
+    /// List rounds this user can read that are still `setup` or `in_progress`.
+    pub fn list_readable_rounds(&self, user_id: &str) -> Result<Vec<Round>, ScoreError> {
+        let conn = self.db.lock();
+        require_user(&conn, user_id)?;
+        let list_sql = "SELECT DISTINCT rounds.id FROM rounds
+             LEFT JOIN round_players
+               ON round_players.round_id = rounds.id AND round_players.user_id = ?1
+             WHERE rounds.status IN ('setup', 'in_progress')
+               AND (
+                 rounds.creator_user_id = ?1
+                 OR rounds.scorekeeper_user_id = ?1
+                 OR round_players.user_id IS NOT NULL
+               )
+             ORDER BY rounds.updated_at DESC, rounds.id";
+        let mut stmt = db_prepare(&conn, list_sql)?;
+        let rows = stmt.query_map(params![user_id], |row| row.get::<_, String>(0))?;
+        let mut round_ids = Vec::new();
+        for row in rows {
+            round_ids.push(row?);
+        }
+        let mut rounds = Vec::new();
+        for round_id in round_ids {
+            rounds.push(load_round_for_user(&conn, user_id, &round_id)?);
+        }
+        Ok(rounds)
     }
 
     /// Change setup choices while the round is in `setup`.
@@ -869,6 +908,107 @@ impl Core {
         tx.commit()?;
         self.events.notify();
         Ok(round)
+    }
+
+    /// Assign the scorekeeper in `setup`, or hand the role off while `in_progress`.
+    pub fn set_scorekeeper(
+        &self,
+        user_id: &str,
+        round_id: &str,
+        input: &SetScorekeeper,
+        meta: &WriteMeta,
+    ) -> Result<Round, ScoreError> {
+        if input.user_id.is_empty() {
+            return Err(ScoreError::InvalidRequest);
+        }
+        let now = self.clock.unix_seconds();
+        let mut conn = self.db.lock();
+        let tx = Database::immediate_transaction(&mut conn)?;
+        require_user(&tx, user_id)?;
+        if let Some(replay) = replay_write::<Round>(&tx, user_id, meta)? {
+            tx.commit()?;
+            return Ok(replay);
+        }
+        let row = load_round_row(&tx, round_id)?;
+        if !can_read_round(&tx, user_id, &row)? {
+            return Err(ScoreError::NotFound);
+        }
+        match row.status {
+            RoundStatus::Setup => {
+                if row.creator_user_id != user_id {
+                    return Err(ScoreError::Forbidden);
+                }
+            }
+            RoundStatus::InProgress => {
+                if row.scorekeeper_user_id != user_id {
+                    return Err(ScoreError::Forbidden);
+                }
+            }
+            RoundStatus::Finished => return Err(ScoreError::RoundNotInProgress),
+        }
+        require_user(&tx, &input.user_id)?;
+        if linked_player_id(&tx, round_id, &input.user_id)?.is_none() {
+            return Err(ScoreError::InvalidRequest);
+        }
+        let revision = row.revision.saturating_add(1);
+        match db_exec(
+            &tx,
+            "UPDATE rounds SET scorekeeper_user_id = ?1, revision = ?2, updated_at = ?3 WHERE id = ?4",
+            params![input.user_id, revision, now, round_id],
+        ) {
+            Ok(_) => {}
+            Err(err) => return Err(err),
+        }
+        let round = load_round_for_user(&tx, user_id, round_id)?;
+        store_write(&tx, user_id, meta, &round, now)?;
+        tx.commit()?;
+        self.events.notify();
+        Ok(round)
+    }
+
+    /// Move a round from `in_progress` to `finished` after every hole is scored.
+    pub fn finish_round(
+        &self,
+        user_id: &str,
+        round_id: &str,
+        meta: &WriteMeta,
+    ) -> Result<Card, ScoreError> {
+        let now = self.clock.unix_seconds();
+        let mut conn = self.db.lock();
+        let tx = Database::immediate_transaction(&mut conn)?;
+        require_user(&tx, user_id)?;
+        if let Some(replay) = replay_write::<Card>(&tx, user_id, meta)? {
+            tx.commit()?;
+            return Ok(replay);
+        }
+        let row = load_round_row(&tx, round_id)?;
+        if !can_read_round(&tx, user_id, &row)? {
+            return Err(ScoreError::NotFound);
+        }
+        if row.scorekeeper_user_id != user_id {
+            return Err(ScoreError::Forbidden);
+        }
+        if row.status != RoundStatus::InProgress {
+            return Err(ScoreError::RoundNotInProgress);
+        }
+        if !card_complete(&tx, &row)? {
+            return Err(ScoreError::IncompleteCard);
+        }
+        let revision = row.revision.saturating_add(1);
+        match db_exec(
+            &tx,
+            "UPDATE rounds SET status = ?1, revision = ?2, updated_at = ?3 WHERE id = ?4",
+            params![RoundStatus::Finished.as_str(), revision, now, round_id],
+        ) {
+            Ok(_) => {}
+            Err(err) => return Err(err),
+        }
+        let updated = load_round_row(&tx, round_id)?;
+        let card = load_card(&tx, &updated)?;
+        store_write(&tx, user_id, meta, &card, now)?;
+        tx.commit()?;
+        self.events.notify();
+        Ok(card)
     }
 
     /// Save or correct one hole. Penalties are already in the numbers.
@@ -1357,6 +1497,30 @@ fn load_card(conn: &rusqlite::Connection, row: &RoundRow) -> Result<Card, ScoreE
     })
 }
 
+fn card_complete(conn: &rusqlite::Connection, row: &RoundRow) -> Result<bool, ScoreError> {
+    let scored = scored_players(conn, &row.round_id)?;
+    if scored.is_empty() {
+        return Ok(false);
+    }
+    for hole_number in 1..=row.hole_count {
+        for player in &scored {
+            let strokes: Option<i64> = conn
+                .query_row(
+                    "SELECT strokes FROM hole_scores
+                     WHERE round_id = ?1 AND hole_number = ?2 AND player_id = ?3",
+                    params![row.round_id, hole_number, player.player_id],
+                    |score_row| score_row.get(0),
+                )
+                .optional()
+                .map_err(ScoreError::from)?;
+            if strokes.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn validate_hole_scores(scored: &[RoundPlayer], input: &SaveHoleScores) -> Result<(), ScoreError> {
     if input.scores.len() != scored.len() {
         return Err(ScoreError::IncompleteHoleScores);
@@ -1609,6 +1773,7 @@ mod tests {
             "idempotency key reuse"
         );
         assert_eq!(ScoreError::InvalidRequest.to_string(), "invalid request");
+        assert_eq!(ScoreError::IncompleteCard.to_string(), "incomplete card");
         let mismatch = ScoreError::CardRevisionMismatch {
             revision: 2,
             card: Box::new(Card {
@@ -3159,5 +3324,418 @@ mod tests {
         core.events.notify();
         let notice = handle.join().expect("join").expect("wait");
         assert_eq!(notice.revision, started.revision);
+    }
+
+    #[test]
+    fn lists_live_rounds_hands_off_scorekeeper_and_finishes() {
+        let (_file, core, user_id) = open_core();
+        let other = login_user(&core, "user_workos_member");
+        let outsider = login_user(&core, "user_workos_out");
+        let created = core
+            .create_round(
+                &user_id,
+                &CreateRound {
+                    course_id: "crs_lilla_vik".to_owned(),
+                    layout_id: "lay_front_9".to_owned(),
+                },
+                &meta("c-live", "POST /v1/rounds", "c-live", None),
+            )
+            .expect("create");
+        let listed = core.list_readable_rounds(&user_id).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed.first().map(|round| round.round_id.as_str()),
+            Some(created.round_id.as_str())
+        );
+        assert!(
+            core.list_readable_rounds(&outsider)
+                .expect("outsider list")
+                .is_empty()
+        );
+        assert!(matches!(
+            core.list_readable_rounds(""),
+            Err(ScoreError::NotFound)
+        ));
+        core.replace_group(
+            &user_id,
+            &created.round_id,
+            &[
+                GroupPlayer {
+                    display_name: "Anna".to_owned(),
+                    scored: true,
+                    user_id: Some(user_id.clone()),
+                },
+                GroupPlayer {
+                    display_name: "Bo".to_owned(),
+                    scored: true,
+                    user_id: Some(other.clone()),
+                },
+            ],
+            &meta("g-live", "PUT group", "g-live", None),
+        )
+        .expect("group");
+        assert!(matches!(
+            core.set_scorekeeper(
+                &other,
+                &created.round_id,
+                &SetScorekeeper {
+                    user_id: other.clone(),
+                },
+                &meta("sk-member", "PUT scorekeeper", "member", None),
+            ),
+            Err(ScoreError::Forbidden)
+        ));
+        assert!(matches!(
+            core.set_scorekeeper(
+                &outsider,
+                &created.round_id,
+                &SetScorekeeper {
+                    user_id: other.clone(),
+                },
+                &meta("sk-out", "PUT scorekeeper", "out", None),
+            ),
+            Err(ScoreError::NotFound)
+        ));
+        assert!(matches!(
+            core.set_scorekeeper(
+                &user_id,
+                &created.round_id,
+                &SetScorekeeper {
+                    user_id: String::new(),
+                },
+                &meta("sk-empty", "PUT scorekeeper", "empty", None),
+            ),
+            Err(ScoreError::InvalidRequest)
+        ));
+        assert!(matches!(
+            core.set_scorekeeper(
+                &user_id,
+                &created.round_id,
+                &SetScorekeeper {
+                    user_id: outsider.clone(),
+                },
+                &meta("sk-unlinked", "PUT scorekeeper", "unlinked", None),
+            ),
+            Err(ScoreError::InvalidRequest)
+        ));
+        let assigned = core
+            .set_scorekeeper(
+                &user_id,
+                &created.round_id,
+                &SetScorekeeper {
+                    user_id: other.clone(),
+                },
+                &meta("sk-setup", "PUT scorekeeper", "setup", None),
+            )
+            .expect("assign");
+        assert_eq!(assigned.scorekeeper_user_id, other);
+        let replay = core
+            .set_scorekeeper(
+                &user_id,
+                &created.round_id,
+                &SetScorekeeper {
+                    user_id: other.clone(),
+                },
+                &meta("sk-setup", "PUT scorekeeper", "setup", None),
+            )
+            .expect("replay assign");
+        assert_eq!(replay.revision, assigned.revision);
+        core.set_round_setup(
+            &user_id,
+            &created.round_id,
+            &SetRoundSetup {
+                rules_agreement: Some(RulesAgreement::Pdga),
+                ..SetRoundSetup::default()
+            },
+            &meta("s-live", "PUT setup", "s-live", None),
+        )
+        .expect("setup");
+        let started = core
+            .start_round(
+                &user_id,
+                &created.round_id,
+                &meta("st-live", "POST start", "st-live", None),
+            )
+            .expect("start");
+        assert!(matches!(
+            core.set_scorekeeper(
+                &user_id,
+                &created.round_id,
+                &SetScorekeeper {
+                    user_id: user_id.clone(),
+                },
+                &meta("sk-creator", "PUT scorekeeper", "creator", None),
+            ),
+            Err(ScoreError::Forbidden)
+        ));
+        let handed = core
+            .set_scorekeeper(
+                &other,
+                &created.round_id,
+                &SetScorekeeper {
+                    user_id: user_id.clone(),
+                },
+                &meta("sk-hand", "PUT scorekeeper", "hand", None),
+            )
+            .expect("handoff");
+        assert_eq!(handed.scorekeeper_user_id, user_id);
+        assert!(handed.revision > started.revision);
+        let players = core
+            .get_round(&user_id, &created.round_id)
+            .expect("round")
+            .players;
+        let anna = players
+            .iter()
+            .find(|player| player.display_name == "Anna")
+            .expect("anna")
+            .player_id
+            .clone();
+        let bo = players
+            .iter()
+            .find(|player| player.display_name == "Bo")
+            .expect("bo")
+            .player_id
+            .clone();
+        assert!(matches!(
+            core.finish_round(
+                &user_id,
+                &created.round_id,
+                &meta("fin-early", "POST finish", "early", None),
+            ),
+            Err(ScoreError::IncompleteCard)
+        ));
+        assert!(matches!(
+            core.finish_round(
+                &other,
+                &created.round_id,
+                &meta("fin-member", "POST finish", "member", None),
+            ),
+            Err(ScoreError::Forbidden)
+        ));
+        assert!(matches!(
+            core.finish_round(
+                &outsider,
+                &created.round_id,
+                &meta("fin-out", "POST finish", "out", None),
+            ),
+            Err(ScoreError::NotFound)
+        ));
+        let mut revision = handed.revision;
+        for hole in 1..=9 {
+            let card = core
+                .save_hole_scores(
+                    &user_id,
+                    &created.round_id,
+                    hole,
+                    &SaveHoleScores {
+                        scores: vec![
+                            HoleScore {
+                                player_id: anna.clone(),
+                                strokes: 3,
+                            },
+                            HoleScore {
+                                player_id: bo.clone(),
+                                strokes: 4,
+                            },
+                        ],
+                    },
+                    &meta(
+                        &format!("h-live-{hole}"),
+                        "PUT scores",
+                        &format!("hole-{hole}"),
+                        Some(revision),
+                    ),
+                )
+                .expect("save");
+            revision = card.revision;
+        }
+        let finished = core
+            .finish_round(
+                &user_id,
+                &created.round_id,
+                &meta("fin-ok", "POST finish", "ok", None),
+            )
+            .expect("finish");
+        assert_eq!(finished.status, RoundStatus::Finished);
+        let replay_finish = core
+            .finish_round(
+                &user_id,
+                &created.round_id,
+                &meta("fin-ok", "POST finish", "ok", None),
+            )
+            .expect("replay finish");
+        assert_eq!(replay_finish.revision, finished.revision);
+        assert!(
+            core.list_readable_rounds(&user_id)
+                .expect("after finish")
+                .is_empty()
+        );
+        assert!(matches!(
+            core.finish_round(
+                &user_id,
+                &created.round_id,
+                &meta("fin-again", "POST finish", "again", None),
+            ),
+            Err(ScoreError::RoundNotInProgress)
+        ));
+        assert!(matches!(
+            core.set_scorekeeper(
+                &user_id,
+                &created.round_id,
+                &SetScorekeeper { user_id: other },
+                &meta("sk-done", "PUT scorekeeper", "done", None),
+            ),
+            Err(ScoreError::RoundNotInProgress)
+        ));
+        assert!(matches!(
+            core.save_hole_scores(
+                &user_id,
+                &created.round_id,
+                1,
+                &SaveHoleScores {
+                    scores: vec![
+                        HoleScore {
+                            player_id: anna,
+                            strokes: 3,
+                        },
+                        HoleScore {
+                            player_id: bo,
+                            strokes: 4,
+                        },
+                    ],
+                },
+                &meta("h-done", "PUT scores", "done", Some(finished.revision)),
+            ),
+            Err(ScoreError::RoundNotInProgress)
+        ));
+        assert!(matches!(
+            core.finish_round(
+                &user_id,
+                &created.round_id,
+                &meta("fin-setup", "POST finish", "setup", None),
+            ),
+            Err(ScoreError::RoundNotInProgress)
+        ));
+        let setup_only = core
+            .create_round(
+                &user_id,
+                &CreateRound {
+                    course_id: "crs_lilla_vik".to_owned(),
+                    layout_id: "lay_front_9".to_owned(),
+                },
+                &meta("c-setup-fin", "POST /v1/rounds", "setup-fin", None),
+            )
+            .expect("setup round");
+        assert!(matches!(
+            core.finish_round(
+                &user_id,
+                &setup_only.round_id,
+                &meta("fin-setup-only", "POST finish", "setup-only", None),
+            ),
+            Err(ScoreError::RoundNotInProgress)
+        ));
+
+        let (_file, core, user_id) = open_core();
+        let other = login_user(&core, "user_workos_trigger");
+        let created = core
+            .create_round(
+                &user_id,
+                &CreateRound {
+                    course_id: "crs_lilla_vik".to_owned(),
+                    layout_id: "lay_front_9".to_owned(),
+                },
+                &meta("c-trig-sk", "POST /v1/rounds", "trig-sk", None),
+            )
+            .expect("create");
+        core.replace_group(
+            &user_id,
+            &created.round_id,
+            &[
+                GroupPlayer {
+                    display_name: "Anna".to_owned(),
+                    scored: true,
+                    user_id: Some(user_id.clone()),
+                },
+                GroupPlayer {
+                    display_name: "Bo".to_owned(),
+                    scored: true,
+                    user_id: Some(other.clone()),
+                },
+            ],
+            &meta("g-trig-sk", "PUT group", "trig-sk", None),
+        )
+        .expect("group");
+        raise_on(
+            &core,
+            "CREATE TRIGGER fail_scorekeeper BEFORE UPDATE OF scorekeeper_user_id ON rounds
+             BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        );
+        assert!(matches!(
+            core.set_scorekeeper(
+                &user_id,
+                &created.round_id,
+                &SetScorekeeper { user_id: other },
+                &meta("sk-trig", "PUT scorekeeper", "trig", None),
+            ),
+            Err(ScoreError::Database(_))
+        ));
+
+        let (_file, core, user_id) = open_core();
+        let (started, player_id) = started_round(&core, &user_id);
+        let mut revision = started.revision;
+        for hole in 1..=started.hole_count {
+            let card = core
+                .save_hole_scores(
+                    &user_id,
+                    &started.round_id,
+                    hole,
+                    &SaveHoleScores {
+                        scores: vec![HoleScore {
+                            player_id: player_id.clone(),
+                            strokes: 3,
+                        }],
+                    },
+                    &meta(
+                        &format!("h-trig-fin-{hole}"),
+                        "PUT scores",
+                        &format!("fin-{hole}"),
+                        Some(revision),
+                    ),
+                )
+                .expect("save");
+            revision = card.revision;
+        }
+        raise_on(
+            &core,
+            "CREATE TRIGGER fail_finish BEFORE UPDATE OF status ON rounds
+             BEGIN SELECT RAISE(ABORT, 'no'); END;",
+        );
+        assert!(matches!(
+            core.finish_round(
+                &user_id,
+                &started.round_id,
+                &meta("fin-trig", "POST finish", "trig", None),
+            ),
+            Err(ScoreError::Database(_))
+        ));
+
+        let (_file, core, user_id) = open_core();
+        let (started, _) = started_round(&core, &user_id);
+        {
+            let conn = core.database().lock();
+            conn.execute(
+                "UPDATE round_players SET scored = 0 WHERE round_id = ?1",
+                params![started.round_id],
+            )
+            .expect("unscore");
+        }
+        assert!(matches!(
+            core.finish_round(
+                &user_id,
+                &started.round_id,
+                &meta("fin-empty", "POST finish", "empty", None),
+            ),
+            Err(ScoreError::IncompleteCard)
+        ));
     }
 }

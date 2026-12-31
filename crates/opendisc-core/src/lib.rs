@@ -15,5 +15,5 @@ pub use db::{Database, Error};
 pub use score::{
     Card, CardHole, CardPlayer, CardRevisionNotice, Course, CourseLayout, CreateRound, GroupPlayer,
     HoleScore, Layout, PlayerScore, Round, RoundStatus, RulesAgreement, SaveHoleScores, ScoreError,
-    ScorekeepingMode, ScoringMode, SetRoundSetup, WriteMeta, request_hash,
+    ScorekeepingMode, ScoringMode, SetRoundSetup, SetScorekeeper, WriteMeta, request_hash,
 };

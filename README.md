@@ -10,9 +10,9 @@ The public HTTP API is versioned. `/v1` is the current experience API. A breakin
 
 Public auth uses WorkOS AuthKit for email, Apple, and Google. The Rust API verifies the AuthKit token once, then issues an OpenDisc session. Native client details are not decided yet.
 
-`/v1` requests have a 1 second time limit. Auth routes exist: `POST /v1/login`, `GET /v1/session`, and `POST /v1/logout`. Live-score routes list prerecorded courses, create and start a round, save hole scores, read the shared card, and stream card-revision notices.
+`/v1` requests have a 1 second time limit. Auth routes exist: `POST /v1/login`, `GET /v1/session`, and `POST /v1/logout`. Live-score routes list prerecorded courses, create and start a round, list live rounds, assign or hand off the scorekeeper, save hole scores, finish a complete card, read the shared card, and stream card-revision notices.
 
-Login accepts a WorkOS AuthKit access token, maps the WorkOS user id to an OpenDisc user, and returns an opaque OpenDisc session. Later `/v1` requests use that session. Sessions expire after 7 days of idle time or 30 days total. Set `WORKOS_CLIENT_ID`, and optionally `WORKOS_ISSUER` and `WORKOS_JWKS_URL`, before login can succeed. `OPENDISC_DATABASE` selects the SQLite file.
+Login accepts a WorkOS AuthKit access token, maps the WorkOS user id to an OpenDisc user, and returns an opaque OpenDisc session. Later `/v1` requests use that session as `Authorization: Bearer` or as the `__Host-opendisc_session` cookie. Cookie-authenticated writes also send `X-CSRF-Token`. Sessions expire after 7 days of idle time or 30 days total. Set `WORKOS_CLIENT_ID`, and optionally `WORKOS_ISSUER` and `WORKOS_JWKS_URL`, before login can succeed. `OPENDISC_DATABASE` selects the SQLite file.
 
 A test-only login screen is served at `/test/login`. It is not a product UI. Start the API, open `http://127.0.0.1:3000/test/login`, and sign in with WorkOS AuthKit hosted login. The screen exchanges the AuthKit code, then posts the access token to `POST /v1/login` and uses the returned OpenDisc session for `GET /v1/session` and `POST /v1/logout`. Those test-screen routes sit outside `/v1` because a live WorkOS code exchange can take longer than the `/v1` one-second timeout.
 

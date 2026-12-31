@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use opendisc_core::{AuthError, Core, IssuedSession, SessionUser, WORKOS_PROVIDER};
@@ -28,6 +28,15 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Maximum request body the `/v1` adapter accepts.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// Browser session cookie. `__Host-` requires `Secure`, `Path=/`, and no `Domain`.
+pub const SESSION_COOKIE: &str = "__Host-opendisc_session";
+
+/// CSRF cookie a first-party browser client can read and copy into `X-CSRF-Token`.
+pub const CSRF_COOKIE: &str = "__Host-opendisc_csrf";
+
+/// Header that carries the CSRF token on cookie-authenticated writes.
+pub const CSRF_HEADER: &str = "x-csrf-token";
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -47,12 +56,17 @@ pub fn router(core: Core, verifier: Arc<dyn TokenVerifier>) -> Router {
                 .route("/logout", post(logout))
                 .route("/courses", get(score::list_courses))
                 .route("/courses/{course_id}", get(score::get_course))
-                .route("/rounds", post(score::create_round))
+                .route("/rounds", get(score::list_rounds).post(score::create_round))
                 .route("/rounds/{round_id}", get(score::get_round))
                 .route("/rounds/{round_id}/setup", put(score::set_setup))
                 .route("/rounds/{round_id}/group", put(score::replace_group))
                 .route("/rounds/{round_id}/join", post(score::join_round))
+                .route(
+                    "/rounds/{round_id}/scorekeeper",
+                    put(score::set_scorekeeper),
+                )
                 .route("/rounds/{round_id}/start", post(score::start_round))
+                .route("/rounds/{round_id}/finish", post(score::finish_round))
                 .route(
                     "/rounds/{round_id}/holes/{hole_number}/scores",
                     put(score::save_hole_scores),
@@ -81,11 +95,13 @@ struct LoginRequest {
 struct LoginResponse {
     session: String,
     user_id: String,
+    csrf_token: String,
 }
 
 #[derive(Debug, Serialize)]
 struct SessionResponse {
     user_id: String,
+    csrf_token: String,
 }
 
 async fn login(
@@ -105,33 +121,41 @@ async fn login(
         .map_err(map_verify_error)?;
     let core = state.core.clone();
     let issued = spawn_login(core, verified.workos_user_id).await?;
-    Ok((
+    let mut response = (
         StatusCode::OK,
         Json(LoginResponse {
-            session: issued.session,
+            session: issued.session.clone(),
             user_id: issued.user_id,
+            csrf_token: issued.csrf_token.clone(),
         }),
-    ))
+    )
+        .into_response();
+    set_session_cookies(&mut response, &issued.session, &issued.csrf_token)?;
+    Ok(response)
 }
 
 async fn session(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Problem> {
-    let token = bearer_token(&headers)?;
-    let user = spawn_session(state.core.clone(), token).await?;
+    let presented = presented_session(&headers)?;
+    let user = spawn_session(state.core.clone(), presented.token.clone()).await?;
+    let csrf_token = spawn_csrf(state.core.clone(), presented.token).await?;
     Ok(Json(SessionResponse {
         user_id: user.user_id,
+        csrf_token,
     }))
 }
 
-async fn logout(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, Problem> {
-    let token = bearer_token(&headers)?;
-    spawn_logout(state.core.clone(), token).await?;
-    Ok(StatusCode::NO_CONTENT)
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, Problem> {
+    let presented = presented_session(&headers)?;
+    if presented.cookie {
+        require_csrf(&state, &headers, &presented.token).await?;
+    }
+    spawn_logout(state.core.clone(), presented.token).await?;
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    clear_session_cookies(&mut response)?;
+    Ok(response)
 }
 
 pub(crate) fn require_json(headers: &HeaderMap) -> Result<(), Problem> {
@@ -166,6 +190,114 @@ pub(crate) fn bearer_token(headers: &HeaderMap) -> Result<String, Problem> {
         return Err(Problem::unauthorized("Missing session"));
     }
     Ok(token.to_owned())
+}
+
+/// Session presented as a bearer token or as the browser session cookie.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PresentedSession {
+    pub(crate) token: String,
+    pub(crate) cookie: bool,
+}
+
+pub(crate) fn presented_session(headers: &HeaderMap) -> Result<PresentedSession, Problem> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return Ok(PresentedSession {
+            token: bearer_token(headers)?,
+            cookie: false,
+        });
+    }
+    let Some(token) = cookie_value(headers, SESSION_COOKIE) else {
+        return Err(Problem::unauthorized("Missing session"));
+    };
+    if token.is_empty() {
+        return Err(Problem::unauthorized("Missing session"));
+    }
+    Ok(PresentedSession {
+        token,
+        cookie: true,
+    })
+}
+
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let header = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in header.split(';') {
+        let part = part.trim();
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        if key == name {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) async fn require_csrf(
+    state: &AppState,
+    headers: &HeaderMap,
+    session: &str,
+) -> Result<(), Problem> {
+    let Some(value) = headers.get(CSRF_HEADER) else {
+        return Err(Problem::forbidden(
+            "https://opendisc.example/problems/csrf-rejected",
+            "Forbidden",
+            "Cookie-authenticated writes require a CSRF token",
+        ));
+    };
+    let Ok(token) = value.to_str() else {
+        return Err(Problem::forbidden(
+            "https://opendisc.example/problems/csrf-rejected",
+            "Forbidden",
+            "Cookie-authenticated writes require a CSRF token",
+        ));
+    };
+    match spawn_verify_csrf(state.core.clone(), session.to_owned(), token.to_owned()).await {
+        Ok(()) => Ok(()),
+        Err(problem) if problem.is_unauthorized() => Err(Problem::forbidden(
+            "https://opendisc.example/problems/csrf-rejected",
+            "Forbidden",
+            "Cookie-authenticated writes require a CSRF token",
+        )),
+        Err(problem) => Err(problem),
+    }
+}
+
+fn set_session_cookies(
+    response: &mut Response,
+    session: &str,
+    csrf_token: &str,
+) -> Result<(), Problem> {
+    append_cookie(
+        response,
+        &format!(
+            "{SESSION_COOKIE}={session}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
+            opendisc_core::ABSOLUTE_TIMEOUT_SECS
+        ),
+    )?;
+    append_cookie(
+        response,
+        &format!(
+            "{CSRF_COOKIE}={csrf_token}; Path=/; Secure; SameSite=Strict; Max-Age={}",
+            opendisc_core::ABSOLUTE_TIMEOUT_SECS
+        ),
+    )
+}
+
+fn clear_session_cookies(response: &mut Response) -> Result<(), Problem> {
+    append_cookie(
+        response,
+        &format!("{SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0"),
+    )?;
+    append_cookie(
+        response,
+        &format!("{CSRF_COOKIE}=; Path=/; Secure; SameSite=Strict; Max-Age=0"),
+    )
+}
+
+fn append_cookie(response: &mut Response, value: &str) -> Result<(), Problem> {
+    let header = HeaderValue::from_str(value).map_err(|_| Problem::internal())?;
+    response.headers_mut().append(header::SET_COOKIE, header);
+    Ok(())
 }
 
 pub(crate) fn map_json_rejection(err: axum::extract::rejection::JsonRejection) -> Problem {
@@ -203,6 +335,22 @@ async fn spawn_login(core: Core, subject: String) -> Result<IssuedSession, Probl
 pub(crate) async fn spawn_session(core: Core, token: String) -> Result<SessionUser, Problem> {
     match tokio::task::spawn_blocking(move || core.session_user(&token)).await {
         Ok(Ok(user)) => Ok(user),
+        Ok(Err(err)) => Err(map_auth_error(err)),
+        Err(_) => Err(Problem::internal()),
+    }
+}
+
+async fn spawn_csrf(core: Core, token: String) -> Result<String, Problem> {
+    match tokio::task::spawn_blocking(move || core.session_csrf_token(&token)).await {
+        Ok(Ok(csrf)) => Ok(csrf),
+        Ok(Err(err)) => Err(map_auth_error(err)),
+        Err(_) => Err(Problem::internal()),
+    }
+}
+
+async fn spawn_verify_csrf(core: Core, session: String, csrf: String) -> Result<(), Problem> {
+    match tokio::task::spawn_blocking(move || core.verify_csrf(&session, &csrf)).await {
+        Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(map_auth_error(err)),
         Err(_) => Err(Problem::internal()),
     }
@@ -301,6 +449,78 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer ".parse().expect("header"));
         assert!(bearer_token(&headers).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("{SESSION_COOKIE}=cookie-session")
+                .parse()
+                .expect("cookie"),
+        );
+        assert!(bearer_token(&headers).is_err());
+        let presented = presented_session(&headers).expect("cookie session");
+        assert!(presented.cookie);
+        assert_eq!(presented.token, "cookie-session");
+    }
+
+    #[test]
+    fn presented_session_and_cookies_cover_header_shapes() {
+        assert!(presented_session(&HeaderMap::new()).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_bytes(&[0xff]).expect("bytes"),
+        );
+        assert!(presented_session(&headers).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Basic abc".parse().expect("header"));
+        assert!(presented_session(&headers).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer ".parse().expect("header"));
+        assert!(presented_session(&headers).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            "Bearer bearer-session".parse().expect("header"),
+        );
+        headers.insert(
+            header::COOKIE,
+            format!("{SESSION_COOKIE}=cookie-session")
+                .parse()
+                .expect("cookie"),
+        );
+        let presented = presented_session(&headers).expect("bearer wins");
+        assert!(!presented.cookie);
+        assert_eq!(presented.token, "bearer-session");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "novalue".parse().expect("cookie"));
+        assert!(presented_session(&headers).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("other=1; {SESSION_COOKIE}=")
+                .parse()
+                .expect("cookie"),
+        );
+        assert!(presented_session(&headers).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            axum::http::HeaderValue::from_bytes(&[0xff]).expect("bytes"),
+        );
+        assert!(cookie_value(&headers, SESSION_COOKIE).is_none());
+
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        set_session_cookies(&mut response, "sess", "csrf").expect("set cookies");
+        clear_session_cookies(&mut response).expect("clear cookies");
+        assert!(append_cookie(&mut response, "bad\ncookie").is_err());
     }
 
     #[test]
@@ -320,6 +540,116 @@ mod tests {
         fn unix_seconds(&self) -> i64 {
             panic!("clock failed");
         }
+    }
+
+    #[tokio::test]
+    async fn session_maps_csrf_lookup_panic_to_500() {
+        let file = NamedTempFile::new().expect("temp database file");
+        let issuer = Core::open(file.path()).expect("open issuer");
+        let issued = issuer
+            .login_with_external("workos", "user_workos_unit")
+            .expect("seed session");
+        let reader = Core::open_with(
+            file.path(),
+            Arc::new(AfterSessionPanic {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            Arc::new(OsRandom),
+        )
+        .expect("open reader");
+        let app = router(reader, Arc::new(UnitFakeVerifier));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/session")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", issued.session))
+                    .body(Body::empty())
+                    .expect("session request"),
+            )
+            .await
+            .expect("session response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    struct AfterSessionPanic {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Clock for AfterSessionPanic {
+        #[allow(clippy::panic)]
+        fn unix_seconds(&self) -> i64 {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| i64::try_from(duration.as_secs()).unwrap_or(0))
+                    .unwrap_or(0)
+            } else {
+                panic!("clock failed");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_maps_csrf_database_failure_to_500() {
+        let file = NamedTempFile::new().expect("temp database file");
+        let core = Core::open(file.path()).expect("open core");
+        let issued = core
+            .login_with_external("workos", "user_workos_unit")
+            .expect("seed session");
+        {
+            let conn = rusqlite::Connection::open(file.path()).expect("second connection");
+            conn.execute_batch("ALTER TABLE sessions DROP COLUMN csrf_token")
+                .expect("drop csrf column");
+        }
+        let app = router(core, Arc::new(UnitFakeVerifier));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/session")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", issued.session))
+                    .body(Body::empty())
+                    .expect("session request"),
+            )
+            .await
+            .expect("session response");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn session_mints_csrf_when_the_stored_token_is_empty() {
+        let file = NamedTempFile::new().expect("temp database file");
+        let core = Core::open(file.path()).expect("open core");
+        let issued = core
+            .login_with_external("workos", "user_workos_unit")
+            .expect("seed session");
+        {
+            let conn = rusqlite::Connection::open(file.path()).expect("second connection");
+            conn.execute("UPDATE sessions SET csrf_token = ''", [])
+                .expect("clear csrf");
+        }
+        let app = router(core, Arc::new(UnitFakeVerifier));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/session")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", issued.session))
+                    .body(Body::empty())
+                    .expect("session request"),
+            )
+            .await
+            .expect("session response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .expect("read body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        let csrf = body
+            .get("csrf_token")
+            .and_then(serde_json::Value::as_str)
+            .expect("csrf_token");
+        assert!(!csrf.is_empty());
+        assert_ne!(csrf, issued.csrf_token);
     }
 
     #[tokio::test]
